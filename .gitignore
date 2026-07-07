@@ -57,6 +57,7 @@ compile_commands.json
 *.log
 *.bak
 *.swp
+.DS_Store
 
 # vcpkg
 vcpkg_installed/
@@ -67,3 +68,16 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# JavaScript / TypeScript tooling
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+dist/
+out/
+coverage/
+*.tsbuildinfo
+*.vsix
+vscode-elysiascript/test.ely

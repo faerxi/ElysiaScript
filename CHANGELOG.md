@@ -1,5 +1,83 @@
 # Changelog
 
+## v0.2 - VS Code tooling baseline
+
+Released: 2026-07-07
+
+ElysiaScript v0.2 adds the first project-owned VS Code extension under the root-level
+`vscode-elysiascript` package. This release keeps the compiler/language core from v0.1 intact
+and focuses on making `.ely` files usable inside VS Code with installable VSIX packages,
+syntax support, compiler-backed commands, and lightweight editor intelligence.
+
+### VS Code Extension
+
+- Added a TypeScript VS Code extension project at `vscode-elysiascript` with its own manifest,
+  TypeScript configuration, package lock, README, license file, VS Code language configuration,
+  TextMate grammar, snippets, and activation entry point.
+- Registered the `elysiascript` language for `.ely` files with aliases for ElysiaScript, elysia,
+  and ely.
+- Added a packaged-extension workflow using `npm run package`, producing installable VSIX builds
+  under the extension-local `dist` directory.
+- Added package hygiene so VSIX contents include only the runtime extension, grammar, snippets,
+  language configuration, README, manifest, and license.
+
+### Syntax, Snippets, and Editing
+
+- Added TextMate highlighting for comments, DSL blocks, strings, path literals, environment
+  variables, decorators, declarations, control keywords, qualifiers, built-in types, constants,
+  numbers, fields, operators, and type-like identifiers.
+- Added semantic token highlighting as a runtime fallback for keywords, types, numbers, strings,
+  properties, function calls, and macros.
+- Added snippets for common language forms including functions, structs, enums, traits,
+  extensions, properties, match/guard blocks, modules, imports, macros, `#shell`, and `#query`.
+- Added comments, bracket pairs, auto-closing pairs, DSL block closing pairs, surrounding pairs,
+  folding markers, and word-pattern configuration for `.ely` files.
+- Fixed return-arrow rendering so the `>` in `->` and `=>` is not treated as a standalone
+  operator or unmatched angle bracket by VS Code.
+
+### Compiler Integration
+
+- Added extension commands for running the current file, checking the current file, opening the
+  ElysiaScript REPL, and running the active selection through `elysc -e`.
+- Added settings for `elysiaScript.compilerPath`, `elysiaScript.buildDirectory`,
+  `elysiaScript.diagnosticsOnSave`, and `elysiaScript.diagnosticsOnOpen`.
+- Added compiler-backed diagnostics by invoking `elysc` and translating current human-readable
+  diagnostic spans into VS Code diagnostics.
+- Added workspace-aware compiler discovery, preferring the configured path, then the project build
+  directory, then `elysc` from `PATH`.
+
+### Lightweight Inspection
+
+- Added document symbols for common top-level declarations such as functions, structs, enums,
+  traits, bindings, extensions, imports, macros, and properties.
+- Added hover text for core language constructs including `let`, `func`, `struct`, `enum`,
+  `trait`, `extend`, `ref`, `mut`, `forall`, `import`, `match`, `macro`, `#shell`, `#query`,
+  and `.value`.
+
+### Repository Hygiene
+
+- Added JavaScript/TypeScript-oriented ignore rules for `node_modules`, `dist`, `out`, coverage,
+  TypeScript build info, VSIX packages, package-manager debug logs, macOS metadata, and the local
+  extension scratch file.
+- Kept generated extension artifacts out of git while preserving source files, lockfile, grammar,
+  snippets, and packaging metadata for reproducible local extension builds.
+
+### Validation
+
+- Verified the v0.2 extension package with `npm run package`.
+- Installed the final local VSIX build through the VS Code CLI for manual editor testing.
+- Verified that `Source/stdlib/OS.ely` still compiles with `elysc` and that the arrow-color issue
+  was caused by extension language configuration rather than compiler diagnostics.
+
+### Known Scope Boundaries
+
+- Diagnostics currently parse `elysc`'s human-readable output; a structured JSON diagnostic mode
+  remains future work.
+- The extension is not yet a full language server and does not provide completion, go-to
+  definition, rename, formatting, or semantic type hovers.
+- Document symbols and hover text are lightweight lexical/editor helpers, not compiler-backed
+  semantic queries.
+
 ## v0.1 - Core language baseline
 
 Released: 2026-07-07

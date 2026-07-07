@@ -1,0 +1,112 @@
+{
+  "Function": {
+    "prefix": "func",
+    "body": [
+      "let ${1:name} = func (${2:.arg Int}) -> ${3:Int} {",
+      "    ${0}",
+      "}"
+    ],
+    "description": "Define a function value"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "let ${1:Name} = struct (${2:.field Int})"
+    ],
+    "description": "Define a struct type value"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "let ${1:Name} = enum {",
+      "    ${2:Case}",
+      "}"
+    ],
+    "description": "Define an enum"
+  },
+  "Trait": {
+    "prefix": "trait",
+    "body": [
+      "trait ${1:Name} {",
+      "    ${2:method}(.self ${3:Self}) -> ${4:Nil}",
+      "}"
+    ],
+    "description": "Define a trait"
+  },
+  "Extend": {
+    "prefix": "extend",
+    "body": [
+      "extend ${1:Type} {",
+      "    ${2:method}(.self ${1:Type}) -> ${3:Nil} {",
+      "        ${0}",
+      "    }",
+      "}"
+    ],
+    "description": "Extend a type with methods"
+  },
+  "Property": {
+    "prefix": "property",
+    "body": [
+      "${1:name} {",
+      "    get { ${2:self.value} }",
+      "    set(.v ${3:Int}) { ${4:self.value = v} }",
+      "}"
+    ],
+    "description": "Define a get/set property inside an extend block"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:value} {",
+      "    case ${2:pattern} -> ${0}",
+      "}"
+    ],
+    "description": "Pattern match expression"
+  },
+  "Guard": {
+    "prefix": "guard",
+    "body": [
+      "guard ${1:condition} else {",
+      "    ${2:return nil}",
+      "}"
+    ],
+    "description": "Guard expression"
+  },
+  "Module": {
+    "prefix": "module",
+    "body": [
+      "module ${1:Package.Module}"
+    ],
+    "description": "Declare a module path"
+  },
+  "Import": {
+    "prefix": "import",
+    "body": [
+      "import ${1:Package.Module}${2: as Alias}"
+    ],
+    "description": "Import a module or symbol"
+  },
+  "Macro": {
+    "prefix": "macro",
+    "body": [
+      "macro ${1:name} = ${2:parserDsl(.context \"expression\", .capture \"all\", .emit \"${input}\")}"
+    ],
+    "description": "Define a macro"
+  },
+  "Shell DSL": {
+    "prefix": "shell",
+    "body": [
+      "#shell {: ${1:printf hi} :}"
+    ],
+    "description": "Insert a shell DSL block"
+  },
+  "Query DSL": {
+    "prefix": "query",
+    "body": [
+      "#query {:",
+      "    ${1:from xs}",
+      ":}"
+    ],
+    "description": "Insert a query DSL block"
+  }
+}
