@@ -1,0 +1,147 @@
+# Code Convention
+
+## Toolchain and Build Baseline
+- **Compiler**: GCC 16
+- **Language standard**: C++26 (`-std=c++26`)
+- **Primary goals**: readability, correctness, maintainability, modern C++ idioms
+
+### Recommended warning flags
+Use at minimum:
+- `-Wall -Wextra -Wpedantic`
+- `-Wconversion -Wsign-conversion`
+- `-Wshadow -Wnon-virtual-dtor -Wold-style-cast`
+- `-Woverloaded-virtual -Wnull-dereference`
+
+Treat warnings as errors in CI:
+- `-Werror`
+
+### Build profiles
+- **Debug/CI**: sanitizers enabled (`address`, `undefined`)
+- **Release**: optimized (`-O3`) and optionally LTO
+
+---
+
+## Formatting (Mandatory)
+All C++ code must be formatted with `clang-format` using the repository `.clang-format`.
+
+- 4 spaces indentation, no tabs
+- 100-char line limit
+- Braces required for control statements (`if/for/while`)
+- Keep functions short and focused
+- One declaration per line
+
+---
+
+## Naming Rules
+- **Types / classes / structs / enums / concepts**: `PascalCase`
+- **Functions / methods / variables / files**: `snake_case`
+- **Constants**: `kPascalCase`
+- **Private members**: trailing underscore (e.g. `size_`)
+- **Namespaces**: `snake_case`, concise
+
+---
+
+## Modern C++26 Usage
+Prefer modern standard facilities over legacy patterns.
+
+### Prefer
+- `constexpr`, `consteval`, `constinit` where appropriate
+- `std::expected<T, E>` for recoverable errors
+- `std::optional<T>` for optional values
+- `std::string_view`, `std::span<T>` for non-owning views
+- `std::ranges` algorithms and views
+- `enum class` over unscoped enums
+- RAII for all resources
+- `[[nodiscard]]` on return values that should not be ignored
+- Concepts for template constraints
+
+### Avoid
+- Raw `new` / `delete` outside low-level internals
+- C-style casts
+- Macro-heavy metaprogramming
+- Unconstrained templates in public APIs
+- “Type trait pyramids” where concepts/reflection are clearer
+
+---
+
+## Static Reflection Policy (Preferred over old TMP)
+Since this project targets C++26, use **static reflection** for type introspection tasks when available.
+
+Use static reflection for:
+- Serialization/deserialization field traversal
+- Enum ↔ string mapping
+- Structural adaptation / schema-like metadata
+- Boilerplate elimination around member inspection
+
+Do **not** build custom macro registries or deep SFINAE detection layers when reflection can solve it more directly.
+
+Guidelines:
+- Keep reflection code centralized (e.g., `reflection_utils.hpp`)
+- Wrap reflection-heavy logic in small, testable APIs
+- Document generated behavior clearly
+- Ensure compile errors remain understandable
+
+---
+
+## Error Handling
+- Use `std::expected<T, E>` for expected failures in domain logic
+- Use exceptions only for truly exceptional/unrecoverable construction/runtime failures
+- Add context to propagated errors
+- Never swallow errors silently
+
+---
+
+## API and Ownership Design
+- Pass non-owning string data as `std::string_view`
+- Pass contiguous non-owning ranges as `std::span<T>`
+- Return owning objects by value or `std::unique_ptr`
+- Use `std::shared_ptr` only when shared ownership is required
+- Explicitly document lifetime assumptions for all non-owning references/views
+
+---
+
+## Templates and Generic Code
+- Constrain templates with concepts
+- Prefer `if constexpr` for compile-time branching
+- Keep diagnostics readable
+- Minimize compile-time complexity
+- Favor clarity over cleverness
+
+---
+
+## Concurrency
+- Prefer `std::jthread` + `std::stop_token` for cancellable async work
+- Avoid detached threads
+- Protect shared mutable state with RAII locking (`std::scoped_lock`, etc.)
+- Document thread-safety guarantees per type:
+    - `thread-safe`
+    - `thread-compatible`
+    - `not thread-safe`
+
+---
+
+## Testing and CI
+Required checks:
+- Formatting (`clang-format --dry-run --Werror`)
+- Lint/static analysis (`clang-tidy`)
+- Unit tests
+- Sanitizer test runs in CI (ASan + UBSan at minimum)
+
+Recommended:
+- Property/fuzz tests for parsing and untrusted input boundaries
+
+---
+
+## Documentation
+- Document all public APIs (purpose, params, return, failure modes)
+- Comments should explain **why**, not restate **what**
+- Add usage examples for complex generic/reflection-based APIs
+
+---
+
+## Pull Request Expectations
+PRs should:
+- Be small and focused
+- Include tests for behavioral changes
+- Keep formatting/lint/tests green
+- Explain intent and tradeoffs in the PR description

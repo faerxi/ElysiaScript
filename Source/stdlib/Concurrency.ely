@@ -1,0 +1,11 @@
+module Concurrency
+
+export intrinsic let awaitAll : (*T) -> async *T
+export intrinsic let awaitAny : (*T) -> async T
+export intrinsic let timeout : (async T, Float) -> async T?TimeoutError
+
+export intrinsic let Task : TaskType
+export intrinsic let Thread : ThreadType
+export intrinsic let Mutex : MutexType
+export intrinsic let Channel : ChannelType
+export intrinsic let Atomic : AtomicType

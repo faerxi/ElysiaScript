@@ -1,0 +1,7 @@
+module Std.Macros
+
+export macro shell = parseDsl(.context "expression", .capture "all", .emit "quote \{ run(@\{tokens:string\}) \}")
+
+export macro query = parseDsl(.context "expression", .grammar "from $binding:ident in $source:expr [where $predicate:expr] [order by $order:expr] [take $take:expr] [drop $drop:expr] select $projection:expr", .emitInput "collect(@\{source\})", .emitSteps "predicate=filter(@\{input\}, \{ @\{binding:ident\} -> @\{predicate\} \});order=sort(@\{input\}, @\{order\});take=take(@\{input\}, @\{take\});drop=drop(@\{input\}, @\{drop\})", .emit "quote \{ map(@\{input\}, \{ @\{binding:ident\} -> @\{projection\} \}) \}")
+
+export macro command = decorator()

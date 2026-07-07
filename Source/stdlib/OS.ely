@@ -1,0 +1,20 @@
+module OS
+
+export intrinsic let env : (String) -> String?
+export intrinsic let envOr : (String, String) -> String
+
+export intrinsic let processResult : (String, String, Int) -> ProcessResult
+export intrinsic let ioError : (String, Int, Path) -> IOError
+export intrinsic let failIO : (String) -> String?IOError
+
+export intrinsic let pwd : () -> Path?IOError
+export intrinsic let exists : (Path) -> Bool
+export intrinsic let isFile : (Path) -> Bool
+export intrinsic let isDir : (Path) -> Bool
+export intrinsic let ls : (Path) -> *Path?IOError
+export intrinsic let cat : (*Path) -> String?IOError
+export intrinsic let mkdir : (Path, Bool) -> Path?IOError
+export intrinsic let cd : (Path) -> Path?IOError
+
+export intrinsic let run : (String) -> ProcessResult?IOError
+export intrinsic let grep : (String, Path) -> *String?IOError

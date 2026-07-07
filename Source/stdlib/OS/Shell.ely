@@ -1,0 +1,4 @@
+module OS.Shell
+
+export intrinsic let run : (String) -> ProcessResult?IOError
+export intrinsic let grep : (String, Path) -> *String?IOError

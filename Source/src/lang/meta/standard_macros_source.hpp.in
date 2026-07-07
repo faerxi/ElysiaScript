@@ -1,0 +1,10 @@
+#pragma once
+
+#include <string_view>
+
+namespace elysc::meta
+{
+
+inline constexpr std::string_view kStandardMacroSource = R"elyscmacros(@ELYSC_STANDARD_MACROS_SOURCE@)elyscmacros";
+
+} // namespace elysc::meta

@@ -1,0 +1,150 @@
+# Changelog
+
+## v0.1 - Core language baseline
+
+Released: 2026-07-07
+
+ElysiaScript v0.1 establishes the first feature-complete core-language baseline for the
+compiler, evaluator, type checker, macro system, and source-first standard library. This
+release is not a production packaging milestone; it is the point where the language's main
+semantic model is implemented end to end and covered by regression tests.
+
+### Compiler Architecture
+
+- Added a structured compiler layout with lexer, parser, AST, checker, evaluator, module,
+  macro, type, diagnostic, and driver components.
+- Added a CMake-based build for the `elysc` CLI and `elysc_tests` regression suite.
+- Added diagnostic source spans, module loading infrastructure, and reusable utility support
+  for overload visitation, pointer/value helpers, logging, annotations, and type utilities.
+- Added CLI execution support for evaluating source snippets and source files through the
+  implemented AST evaluator backend.
+
+### Core Syntax and AST
+
+- Implemented literals, identifiers, tuples, named tuples, dictionaries, lists, ranges,
+  blocks, conditionals, guards, pattern matching, assignment, field access, calls, pipes,
+  unary and binary operators, string interpolation, closures, functions, structs, enums,
+  traits, extensions, imports, exports, modules, macros, decorators, DSL blocks, quote,
+  splice, and emit forms.
+- Added AST cloning, printing, and traversal coverage for the implemented node set.
+- Added parser support for property declarations, enum declarations, first-class `ref`
+  expressions, type syntax, pattern syntax, and macro/DSL/decorator syntax.
+
+### Type System
+
+- Implemented gradual type inference with `Unknown` compatibility for incomplete or
+  intentionally dynamic surfaces.
+- Implemented primitive types, named types, named tuple and positional tuple types,
+  dictionary types, function types, packs, optional values, throwable values, async values,
+  ownership qualifiers, `ref` qualifiers, and trait predicate forms.
+- Implemented generic structs and type aliases with angle-bracket type instantiation such as
+  `Pair<Int, String>`.
+- Preserved the "types are values" model by treating type names as ordinary values in
+  expression context while resolving them as types in annotation/type-expression context.
+  Expression-level type names now use `Type<T>` typing, so `let x : Int = Int` is rejected,
+  while `let MyInt = Int; let x : MyInt = 42` remains valid.
+- Implemented type-value calls as value-level calls: `Pair(Int, String)` constructs a value
+  using `Int` and `String` as arguments; it is not sugar for `Pair<Int, String>`.
+
+### Functions, Effects, and Control Flow
+
+- Implemented named and positional function parameters, default values, return annotations,
+  generic function signatures, closures, and case closures.
+- Implemented optional and throwable typing with `try`, `try?`, `try!`, `throw`, and `catch`.
+- Implemented async typing and evaluator support for pending async values, `await`, async
+  propagation through expressions, and pack-broadcast async launch/join behavior.
+- Implemented guard and match flow checks, including guard-exit requirements and unreachable
+  code diagnostics after guaranteed exits.
+
+### Structs, Properties, and Extensions
+
+- Implemented struct type values, struct construction, structural field typing, named field
+  validation, and field assignment checks.
+- Implemented struct normalization through `*value`, producing named-tuple views for struct
+  values where appropriate.
+- Implemented `extend` methods and method dispatch, including trait extension methods and
+  ambiguity diagnostics.
+- Implemented read-only and read-write struct properties. Property getters are exposed as
+  field reads, and setters are invoked by property assignment on mutable receivers.
+
+### Enums and Pattern Matching
+
+- Implemented enum declarations as dynamic nominal runtime values.
+- Implemented enum case values, payload constructors, payload field typing, and runtime enum
+  equality/display support.
+- Implemented enum pattern matching, including payload destructuring such as
+  `case Rgb(.r, .g, .b)`.
+- Implemented tuple, named tuple, optional, strict type, value, wildcard, binding, and guarded
+  match patterns.
+
+### References and Ownership
+
+- Implemented `ref` parameters, including read-only refs and `ref mut` writeback for mutable
+  bindings and field/index chains.
+- Implemented first-class `ref T` values with `.value` read/write access.
+- Implemented first-class refs to bindings and field/index chains, including `ref p.x`.
+- Implemented conservative lifetime checks for first-class refs: local-origin refs cannot
+  escape their defining scope, while caller-origin refs may be returned when the declared
+  return type allows it.
+- Implemented runtime borrow refs that preserve writeback behavior for returned caller-origin
+  refs and field-chain refs.
+- Implemented ARC-style owned/shared/weak reference value shapes used by the evaluator.
+
+### Traits and Dynamic Dispatch
+
+- Implemented trait declarations, trait aliases, trait method requirements, trait extension
+  methods, and trait implementation derivation from provided methods.
+- Implemented `any Trait` predicate use in annotation contexts and `some Trait` dynamic-dispatch
+  boxes at runtime.
+- Implemented trait algebra forms for conjunction, disjunction, and negation in predicate
+  contexts.
+
+### Modules and Imports
+
+- Implemented module declarations, exports, imports, wildcard imports, symbol imports, symbol
+  aliases, and module aliases.
+- Implemented module metadata registration and source-file module loading through the module
+  registry.
+- Implemented type checking through module aliases, including callable module fields such as
+  `Collections.Query.take` and `import Collections.Query as Query`.
+
+### Macros and DSL Blocks
+
+- Implemented macro collection and expansion for parser DSL blocks and decorators.
+- Implemented source-defined standard macros through the standard library source file.
+- Implemented quote, splice, and emit materialization for AST-producing macro output.
+- Implemented `#shell` and `#query` as standard-library DSL blocks backed by the general macro
+  expansion system rather than compiler-only syntax.
+- Added expansion diagnostics for unexpanded macros, decorators, and DSL blocks.
+
+### Standard Library
+
+- Added source-first standard library declarations under `Source/stdlib`.
+- Added core declarations, query collection APIs, OS/process APIs, shell DSL declarations,
+  concurrency declarations, and standard macro declarations.
+- Added intrinsic declarations where the source API links to evaluator-provided native
+  functionality.
+- Added typed query APIs and module aliases with regression coverage for both positive and
+  negative type-checking cases.
+
+### Tests and Validation
+
+- Added a C++ regression suite covering lexer, parser, checker, evaluator, module loading,
+  macros, standard library declarations, effects, async behavior, patterns, structs, enums,
+  properties, refs, and type-value semantics.
+- The v0.1 baseline is validated by `elysc_tests`, which currently passes 927 tests.
+- Added CLI probes during development for key semantic boundaries including type values,
+  property setters, field-chain refs, escaping refs, module alias calls, tuple indexing, struct
+  normalization, enum payload matching, and query APIs.
+
+### Known Scope Boundaries
+
+- The backend is currently an AST evaluator, not a lowering/code-generation backend.
+- The type system has a practical `Type<T>` expression model, but a fuller kind/metatype system
+  remains future work.
+- Ref lifetime checking is conservative and targeted at core safety boundaries; it is not a
+  full borrow-checker implementation.
+- The standard library is a source-first baseline intended for expansion after the core language
+  stabilizes.
+- Packaging, formatter/linter integration, IDE integration, and release distribution are outside
+  the v0.1 implementation scope.

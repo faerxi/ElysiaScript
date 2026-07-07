@@ -1,0 +1,233 @@
+#pragma once
+
+#include "diag/diagnostic.hpp"
+#include "environment.hpp"
+#include "lang/ast/node.hpp"
+#include "value.hpp"
+
+#include <expected>
+#include <mutex>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <variant>
+
+namespace elysc
+{
+class ModuleRegistry;
+} // namespace elysc
+
+namespace elysc
+{
+
+// ── Evaluation signals (control flow + errors) ────────────────────────────────
+/// Language-level thrown error (from T?E, `throw` expression).
+struct ThrowSignal
+{
+    Value error;
+};
+/// `return` from a function body.
+struct ReturnSignal
+{
+    Value value;
+};
+/// `guard` early exit (the else-block evaluated to this).
+struct GuardExitSignal
+{
+    Value value;
+};
+/// Host / runtime error (bug, type mismatch that shouldn't happen at runtime).
+struct RuntimeError
+{
+    std::string message;
+    SourceSpan span;
+};
+
+using EvalSignal = std::variant<ThrowSignal, ReturnSignal, GuardExitSignal, RuntimeError>;
+using EvalResult = std::expected<Value, EvalSignal>;
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+[[nodiscard]] inline EvalResult ok(Value v)
+{
+    return v;
+}
+[[nodiscard]] inline EvalResult throw_err(Value err)
+{
+    return std::unexpected(EvalSignal{ThrowSignal{std::move(err)}});
+}
+[[nodiscard]] inline EvalResult runtime_err(std::string msg, SourceSpan span = {})
+{
+    return std::unexpected(EvalSignal{RuntimeError{std::move(msg), span}});
+}
+
+// ── Evaluator ─────────────────────────────────────────────────────────────────
+/// Tree-walking evaluator.  Operates on the `ast::Node` tree produced by the
+/// `Parser`.  Uses `EvalResult` (std::expected) for all control flow signals
+/// so that C++ exceptions are reserved for host/internal faults.
+class Evaluator
+{
+  public:
+    explicit Evaluator(DiagnosticEngine& diag);
+    ~Evaluator();
+
+    void set_module_registry(ModuleRegistry* reg);
+    [[nodiscard]] std::set<std::string> module_exports() const;
+    [[nodiscard]] std::set<std::string> module_internals() const;
+
+    /// Evaluate a node in the given environment.
+    [[nodiscard]] EvalResult eval(const ast::Node& node, Environment& env);
+    [[nodiscard]] EvalResult eval(const ast::NodePtr& node, Environment& env);
+
+    /// Evaluate a whole program block and return the last value.
+    [[nodiscard]] EvalResult eval_program(ast::NodePtr program);
+
+    [[nodiscard]] std::shared_ptr<Environment> global_env() const { return _global; }
+
+    /// Public entry point for calling a closure — used by builtins.
+    [[nodiscard]] EvalResult invoke(ClosureVal& fn, std::vector<Value> args);
+    [[nodiscard]] EvalResult force_async(Value& value, SourceSpan span);
+
+  private:
+    // ── Expression evaluation ─────────────────────────────────────────────────
+    [[nodiscard]] EvalResult eval_block(const ast::Block&, Environment&);
+    [[nodiscard]] EvalResult eval_let_decl(const ast::LetDecl&, Environment&);
+    [[nodiscard]] EvalResult eval_func_expr(const ast::FuncExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_struct_expr(const ast::StructExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_call(const ast::CallExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_field(const ast::FieldAccess&, Environment&);
+    [[nodiscard]] EvalResult eval_if(const ast::IfExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_guard(const ast::GuardExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_guard_let(const ast::GuardLetExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_match(const ast::MatchExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_try(const ast::TryExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_catch(const ast::CatchExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_pipe(const ast::PipeExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_binop(const ast::BinExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_unop(const ast::UnExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_string_lit(const ast::StringLit&, Environment&);
+    [[nodiscard]] EvalResult eval_tuple_lit(const ast::TupleLit&, Environment&);
+    [[nodiscard]] EvalResult eval_dict_lit(const ast::DictLit&, Environment&);
+    [[nodiscard]] EvalResult eval_closure(const ast::ClosureExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_case_closure(const ast::CaseClosure&, Environment&);
+    [[nodiscard]] EvalResult eval_range(const ast::RangeExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_pack_broadcast(const ast::PackBroadcast&, Environment&);
+    [[nodiscard]] EvalResult eval_assign(const ast::AssignExpr&, Environment&);
+
+    // ── Call helpers ──────────────────────────────────────────────────────────
+    [[nodiscard]] EvalResult call_closure(ClosureVal& fn, std::vector<Value> args,
+                                          std::vector<std::string> arg_names, SourceSpan call_site,
+                                          Environment* caller_env = nullptr,
+                                          std::vector<std::string> ref_sources = {},
+                                          bool force_async_body = false);
+    [[nodiscard]] EvalResult call_struct_type(StructTypeVal& st, std::vector<Value> args,
+                                              std::vector<std::string> arg_names);
+    [[nodiscard]] EvalResult launch_async(Value& value, SourceSpan span);
+    [[nodiscard]] AsyncRunPolicy select_async_run_policy(const AsyncVal& async) const;
+    [[nodiscard]] EvalResult dispatch_async_task(AsyncVal& async, SourceSpan span, bool wait);
+    [[nodiscard]] EvalResult run_async_task_inline(AsyncVal& async, SourceSpan span);
+    [[nodiscard]] EvalResult start_async_task_host_worker(AsyncVal& async, SourceSpan span,
+                                                          bool wait);
+    [[nodiscard]] EvalResult await_async_task(AsyncVal& async, SourceSpan span);
+    [[nodiscard]] EvalResult execute_async_task_body(AsyncVal& async, SourceSpan span);
+    struct AsyncTaskPayload
+    {
+        Value callable;
+        std::vector<Value> args;
+        std::vector<std::string> arg_names;
+        SourceSpan call_site;
+        std::shared_ptr<Environment> caller_env;
+        std::vector<std::string> ref_sources;
+    };
+    struct AsyncExecutorContext
+    {
+        explicit AsyncExecutorContext(Evaluator& owner) : evaluator(&owner) {}
+
+        [[nodiscard]] EvalResult execute(AsyncTaskPayload payload,
+                                         std::shared_ptr<AsyncTaskTerminal> terminal,
+                                         SourceSpan span);
+        void register_task(std::shared_ptr<AsyncTaskHandle> task);
+        void shutdown();
+        void prune_expired_tasks_locked();
+
+      private:
+        std::mutex mutex;
+        std::vector<std::weak_ptr<AsyncTaskHandle>> tasks;
+        Evaluator* evaluator{nullptr};
+    };
+    [[nodiscard]] EvalResult execute_async_task_body(AsyncTaskPayload payload,
+                                                     std::shared_ptr<AsyncTaskTerminal> terminal,
+                                                     SourceSpan span);
+    void apply_async_terminal(AsyncVal& async, const std::shared_ptr<AsyncTaskTerminal>& terminal);
+
+    // ── Method dispatch (extend / trait / some) ─────────────────────────────
+    /// Dispatch `receiver.name(args)` against vtables, the extend method
+    /// registry, struct/tuple closure fields, or a UFCS free function.
+    [[nodiscard]] EvalResult dispatch_method(Value receiver, const std::string& name,
+                                             std::vector<Value> args,
+                                             std::vector<std::string> arg_names, SourceSpan span,
+                                             Environment& env);
+    /// Dispatch `Trait.method(receiver, args...)` against the named trait only.
+    [[nodiscard]] EvalResult dispatch_trait_method(Value receiver, const std::string& trait,
+                                                   const std::string& name, std::vector<Value> args,
+                                                   std::vector<std::string> arg_names,
+                                                   SourceSpan span);
+    /// Apply a `let` type annotation at runtime: box into `some`, or wrap in an
+    /// owned/shared/weak ARC reference.  No-op for plain annotations.
+    [[nodiscard]] Value coerce_to_annotation(Value v, const ast::Node* annot);
+    [[nodiscard]] Value coerce_to_annotation(Value v, const RuntimeTypeAnnotation& annot);
+
+    // ── Pattern matching ──────────────────────────────────────────────────────
+    [[nodiscard]] bool match_pattern(const ast::Node& pat, const Value& val, Environment& out_env);
+    [[nodiscard]] bool value_matches_type_pattern(const Value& val,
+                                                  const ast::Node* type_expr) const;
+    [[nodiscard]] bool value_implements_trait(const Value& val, const std::string& trait) const;
+
+    // ── Arithmetic helpers ────────────────────────────────────────────────────
+    [[nodiscard]] EvalResult numeric_binop(std::string_view op, const Value& lhs, const Value& rhs,
+                                           SourceSpan span);
+
+    // ── Module support ─────────────────────────────────────────────────────
+    [[nodiscard]] EvalResult eval_import(const ast::ImportDecl&, Environment&);
+
+    // ── Entity definition helpers ───────────────────────────────────────────
+    struct EntityDefinitions
+    {
+        explicit EntityDefinitions(Evaluator& evaluator) : _evaluator(evaluator) {}
+
+        void define_trait(std::string name);
+        void define_trait_method(std::string trait_name, std::string method_name);
+        void define_method(std::string type_name, std::string method_name, Value method);
+        void define_trait_extension_method(std::string trait_name, std::string method_name,
+                                           Value method);
+        void define_trait_impl(std::string type_name, std::string trait_name);
+        void derive_trait_impls_from_methods(const std::string& type_name);
+
+      private:
+        Evaluator& _evaluator;
+    };
+
+    DiagnosticEngine& _diag;
+    std::shared_ptr<Environment> _global;
+    std::shared_ptr<ast::Node> _program_keepalive;
+    ModuleRegistry* _module_reg{nullptr};
+    mutable std::mutex _module_mutex;
+    std::set<std::string> _module_exports;   ///< names exported by THIS module
+    std::set<std::string> _module_internals; ///< names internal to THIS module's package
+    std::set<std::string> _declared_traits;
+    std::set<std::string> _user_declared_traits;
+    std::set<std::string> _trait_aliases;
+    std::unordered_map<std::string, std::string> _trait_alias_targets;
+    std::unordered_map<std::string, std::string> _type_alias_targets;
+    mutable std::mutex _entity_mutex;
+    std::shared_ptr<AsyncExecutorContext> _async_executor;
+    /// Method registry populated by `extend` blocks: type name → (method → closure).
+    std::unordered_map<std::string, std::map<std::string, Value>> _methods;
+    /// Trait support for constrained extensions and `some Trait` boxing.
+    std::unordered_map<std::string, std::set<std::string>> _trait_methods;
+    std::unordered_map<std::string, std::set<std::string>> _type_methods;
+    std::unordered_map<std::string, std::set<std::string>> _type_traits;
+    std::unordered_map<std::string, std::map<std::string, Value>> _trait_methods_impls;
+    EntityDefinitions _entities;
+};
+
+} // namespace elysc

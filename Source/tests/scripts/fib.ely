@@ -1,0 +1,7 @@
+// Fibonacci — recursive
+let fib = func (.n Int) -> Int {
+    if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+let result = fib(10)
+print("fib(10) = {result}")

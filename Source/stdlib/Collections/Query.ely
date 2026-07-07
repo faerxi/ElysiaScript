@@ -1,0 +1,36 @@
+module Collections.Query
+
+trait <forall C> Container {
+	associated ElementType = C.ElementType
+	count(.self C) -> Int
+	isEmpty(.self C) -> Bool
+}
+
+trait <forall C> Iterable {
+	associated ElementType = C.ElementType
+	next(.self mut C) -> ElementType?Exhausted
+}
+
+trait <forall C> Queryable {
+	associated ElementType = C.ElementType
+}
+
+trait <forall C> Collection {
+	associated ElementType = C.ElementType
+	at(.self C, .index Int) -> ElementType
+}
+
+export intrinsic let filter : (*T, (T) -> Bool) -> *T
+export intrinsic let map : (*T, (T) -> U) -> *U
+export intrinsic let flatMap : (*T, (T) -> *U) -> *U
+export intrinsic let reduce : (*T, U, (U, T) -> U) -> U
+export intrinsic let sort : (*T, (T, T) -> Bool) -> *T
+export intrinsic let groupBy : (*T, (T) -> K) -> *(.key K, .values *T)
+export intrinsic let zip : (*T, *U) -> *(T, U)
+export intrinsic let take : (*T, Int) -> *T
+export intrinsic let drop : (*T, Int) -> *T
+export intrinsic let collect : (*T) -> *T
+export intrinsic let count : (*T) -> Int
+export intrinsic let first : (*T) -> T?
+export intrinsic let last : (*T) -> T?
+export intrinsic let forEach : (*T, (T) -> ()) -> ()

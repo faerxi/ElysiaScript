@@ -1,0 +1,31 @@
+module Core
+
+export intrinsic let print : (Any) -> ()
+export intrinsic let println : (Any) -> ()
+
+export intrinsic let toString : (Any) -> String
+export intrinsic let toInt : (Any) -> Int?
+export intrinsic let toFloat : (Any) -> Float?
+
+export intrinsic let sqrt : (Any) -> Float
+export intrinsic let abs : (Any) -> Any
+export intrinsic let pow : (Any, Any) -> Float
+
+export intrinsic let count : (Any) -> Int
+export intrinsic let at : (Any, Int) -> Any
+export intrinsic let first : (Any) -> Any
+export intrinsic let last : (Any) -> Any
+export intrinsic let append : (Any, Any) -> Any
+
+export intrinsic let length : (String) -> Int
+export intrinsic let toUpperCase : (String) -> String
+export intrinsic let toLowerCase : (String) -> String
+
+export intrinsic let isInt : (Any) -> Bool
+export intrinsic let isFloat : (Any) -> Bool
+export intrinsic let isString : (Any) -> Bool
+export intrinsic let isBool : (Any) -> Bool
+export intrinsic let isList : (Any) -> Bool
+export intrinsic let isDict : (Any) -> Bool
+export intrinsic let isFunction : (Any) -> Bool
+export intrinsic let isNil : (Any) -> Bool
