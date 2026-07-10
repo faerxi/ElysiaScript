@@ -11,6 +11,7 @@ VS Code language support for ElysiaScript.
 - Commands for running the current file, checking the current file, opening the REPL, and running the current selection
 - Compiler-backed diagnostics on save using `elysc`
 - Lightweight document symbols and keyword hovers for core language constructs
+- Optional semantic token highlighting (`elysiaScript.enableSemanticHighlighting`, disabled by default for rendering stability)
 
 Set `elysiaScript.compilerPath` when `elysc` is not available from the workspace build directory or `PATH`.
 

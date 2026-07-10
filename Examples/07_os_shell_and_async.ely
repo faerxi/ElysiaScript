@@ -1,0 +1,32 @@
+// 07_os_shell_and_async.ely
+// Path/env/process APIs, @command, #shell, async/await.
+
+let home = $HOME ?? "~"
+let project = '.' / 'work' / 'elysia'
+
+@command
+let grep_files = func (.pattern String, .path Path, .context Int = 0) -> ProcessResult?IOError {
+    run("printf examples-ok")
+}
+
+let shell_result = #shell {:
+    printf examples-ok
+:}
+
+let fetch_user = func (.id Int) -> async (.name String, .age Int) {
+    (.name "user-{id}", .age id + 20)
+}
+
+let load_names = func (.ids *Int) -> async *String {
+    let pending = *(fetch_user(ids))
+    let users = await pending
+    users
+    |> map { $0.name }
+    |> collect
+}
+
+let run_names = func () -> async *String {
+    await load_names((1, 2, 3))
+}
+
+let names_task = run_names()

@@ -4,14 +4,14 @@
 
 Released: 2026-07-07
 
-ElysiaScript v0.2 adds the first project-owned VS Code extension under the root-level
-`vscode-elysiascript` package. This release keeps the compiler/language core from v0.1 intact
+ElysiaScript v0.2 adds the first project-owned VS Code extension, now located under
+`Tools/VSCode`. This release keeps the compiler/language core from v0.1 intact
 and focuses on making `.ely` files usable inside VS Code with installable VSIX packages,
 syntax support, compiler-backed commands, and lightweight editor intelligence.
 
 ### VS Code Extension
 
-- Added a TypeScript VS Code extension project at `vscode-elysiascript` with its own manifest,
+- Added a TypeScript VS Code extension project at `Tools/VSCode` with its own manifest,
   TypeScript configuration, package lock, README, license file, VS Code language configuration,
   TextMate grammar, snippets, and activation entry point.
 - Registered the `elysiascript` language for `.ely` files with aliases for ElysiaScript, elysia,

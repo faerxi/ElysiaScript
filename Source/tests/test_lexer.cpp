@@ -256,6 +256,44 @@ TEST(Lexer, PipeArrow)
 {
     EXPECT_EQ(kinds("|>")[0], TokenKind::PipeArrow);
 }
+
+TEST(Lexer, BinaryOperatorsSuppressAsi)
+{
+    auto ks = kinds("x\n    |> f");
+    ASSERT_GE(ks.size(), 4u);
+    EXPECT_EQ(ks[0], TokenKind::Identifier);
+    EXPECT_EQ(ks[1], TokenKind::PipeArrow);
+    EXPECT_EQ(ks[2], TokenKind::Identifier);
+
+    ks = kinds("x\n    + y");
+    ASSERT_GE(ks.size(), 4u);
+    EXPECT_EQ(ks[0], TokenKind::Identifier);
+    EXPECT_EQ(ks[1], TokenKind::Plus);
+    EXPECT_EQ(ks[2], TokenKind::Identifier);
+
+    ks = kinds("x\n    and y");
+    ASSERT_GE(ks.size(), 4u);
+    EXPECT_EQ(ks[0], TokenKind::Identifier);
+    EXPECT_EQ(ks[1], TokenKind::And);
+    EXPECT_EQ(ks[2], TokenKind::Identifier);
+}
+
+TEST(Lexer, AsiLookaheadDoesNotDiagnoseExpressionStarts)
+{
+    SourceManager sm{"let double = { $0 * 2 }\n21 |> double"};
+    DiagnosticEngine diag;
+    Lexer lexer{sm, diag};
+    auto toks = lexer.tokenize_all();
+    EXPECT_FALSE(diag.has_errors());
+    bool saw_integer_expr = false;
+    for (const auto& tok : toks)
+    {
+        saw_integer_expr = saw_integer_expr ||
+                           (tok.kind == TokenKind::Integral && tok.int_val == 21);
+    }
+    EXPECT_TRUE(saw_integer_expr);
+}
+
 TEST(Lexer, NullCoal)
 {
     EXPECT_EQ(kinds("??")[0], TokenKind::NullCoal);

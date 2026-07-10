@@ -66,8 +66,8 @@ set(ELYSC_LIB_SOURCES
     Source/src/driver/runner.cpp
     Source/src/driver/repl.cpp
     # util
-    Source/src/util/log.cpp
-    Source/src/util/ptr.cpp
+    Source/src/util/annot.hpp
+    Source/src/util/overload.hpp
 )
 
 # ── Main binary ──────────────────────────────────────────────────────────────
@@ -78,6 +78,8 @@ add_executable(elysc
 target_compile_options(elysc PRIVATE -freflection ${ELYSC_WARN_FLAGS})
 target_include_directories(elysc PRIVATE Source/include Source/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 
+install(TARGETS elysc RUNTIME DESTINATION bin)
+
 # Sanitizers in Debug builds
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(elysc PRIVATE -fsanitize=address,undefined)
@@ -85,32 +87,40 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 
 # ── Tests ────────────────────────────────────────────────────────────────────
+option(ELYSC_BUILD_TESTS "Build ElysiaScript unit tests" ON)
+
+if(ELYSC_BUILD_TESTS)
 enable_testing()
 
-# Build GoogleTest from source to avoid ABI mismatch with system-installed libs.
-# We use a vendored copy from Unreal Engine's ShaderConductor; fall back to
-# FetchContent if that path doesn't exist.
-set(GTEST_SOURCE_DIR
-    "$ENV{HOME}/UnrealEngine.nosync/Engine/Source/ThirdParty/ShaderConductor/ShaderConductor/External/googletest"
-    CACHE PATH "Path to GoogleTest source tree")
+# Build GoogleTest with the active compiler by default to avoid C++ standard-library
+# ABI mismatches on macOS. Prefer the repository submodule when present so local
+# test builds do not block on FetchContent. System/package-manager GTest is opt-in.
+set(ELYSC_DEFAULT_GTEST_SOURCE_DIR "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/googletest/CMakeLists.txt")
+    set(ELYSC_DEFAULT_GTEST_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ThirdParty/googletest")
+endif()
+set(ELYSC_GTEST_SOURCE_DIR "${ELYSC_DEFAULT_GTEST_SOURCE_DIR}" CACHE PATH "Optional path to a local GoogleTest source tree")
+option(ELYSC_USE_SYSTEM_GTEST "Use an installed GTest package instead of FetchContent" OFF)
+if(NOT ELYSC_USE_SYSTEM_GTEST AND NOT ELYSC_GTEST_SOURCE_DIR AND ELYSC_DEFAULT_GTEST_SOURCE_DIR)
+    set(ELYSC_GTEST_SOURCE_DIR "${ELYSC_DEFAULT_GTEST_SOURCE_DIR}" CACHE PATH "Optional path to a local GoogleTest source tree" FORCE)
+endif()
 
-if(EXISTS "${GTEST_SOURCE_DIR}/CMakeLists.txt")
+if(ELYSC_GTEST_SOURCE_DIR AND EXISTS "${ELYSC_GTEST_SOURCE_DIR}/CMakeLists.txt")
     set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-    add_subdirectory(${GTEST_SOURCE_DIR} ${CMAKE_BINARY_DIR}/_deps/googletest-build EXCLUDE_FROM_ALL)
+    add_subdirectory(${ELYSC_GTEST_SOURCE_DIR} ${CMAKE_BINARY_DIR}/_deps/googletest-build EXCLUDE_FROM_ALL)
+elseif(ELYSC_USE_SYSTEM_GTEST)
+    find_package(GTest CONFIG REQUIRED)
 else()
-    find_package(GTest CONFIG QUIET)
-    if(NOT GTest_FOUND)
-        include(FetchContent)
-        FetchContent_Declare(
-            googletest
-            GIT_REPOSITORY https://github.com/google/googletest.git
-            GIT_TAG        v1.15.2
-            GIT_SHALLOW    TRUE
-        )
-        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-        FetchContent_MakeAvailable(googletest)
-    endif()
+    include(FetchContent)
+    FetchContent_Declare(
+        googletest
+        URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.tar.gz
+        URL_HASH SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
+    )
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
 endif()
 
 add_executable(elysc_tests
@@ -122,7 +132,8 @@ add_executable(elysc_tests
 )
 target_compile_options(elysc_tests PRIVATE -freflection ${ELYSC_WARN_FLAGS})
 target_include_directories(elysc_tests PRIVATE Source/include Source/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(elysc_tests PRIVATE GTest::gtest_main GTest::gmock)
+target_link_libraries(elysc_tests PRIVATE GTest::gtest_main)
 
 include(GoogleTest)
 gtest_discover_tests(elysc_tests)
+endif()

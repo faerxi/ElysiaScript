@@ -1,0 +1,29 @@
+// 02_functions_and_pipe.ely
+// Functions, closures, recursion, default params, pipe, UFCS.
+
+let double = func (.x Int) -> Int { x * 2 }
+
+let connect = func (.host String, .port Int = 8080) -> String {
+    "{host}:{port}"
+}
+
+let fib : (Int) -> Int = func (.n Int) -> Int {
+    if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+let add = { x, y -> x + y }
+let inc = { $0 + 1 }
+
+let n = 10
+let m = n |> double
+let sum = 3 |> add(_, 5)
+
+let names : *String = ("zoe", "amy", "li")
+let sorted_upper = names
+                |> map { $0.toUpperCase() }
+                |> sort
+                |> collect
+
+let endpoint_a = connect(.host "localhost")
+let endpoint_b = connect(.host "localhost", .port 443)
+

@@ -273,37 +273,61 @@ struct AsyncVal
 /// collections (copy-on-write semantics can be added later).
 class Value
 {
-  public:
+public:
     Value() noexcept; ///< Default: nil
     ~Value();
 
     Value(const Value&);
+
     Value(Value&&) noexcept;
+
     Value& operator=(const Value&);
+
     Value& operator=(Value&&) noexcept;
 
     // ── Factories ─────────────────────────────────────────────────────────────
     [[nodiscard]] static Value nil() noexcept;
+
     [[nodiscard]] static Value from_bool(bool v) noexcept;
+
     [[nodiscard]] static Value from_int(int64_t v) noexcept;
+
     [[nodiscard]] static Value from_float(double v) noexcept;
+
     [[nodiscard]] static Value from_char(char32_t v) noexcept;
+
     [[nodiscard]] static Value from_string(std::string v);
+
     [[nodiscard]] static Value from_path(std::string v);
+
     [[nodiscard]] static Value from_list(std::vector<Value> elements);
+
     [[nodiscard]] static Value from_named_tuple(std::map<std::string, Value> fields);
+
     [[nodiscard]] static Value from_dict(std::vector<std::pair<Value, Value>> entries);
+
     [[nodiscard]] static Value from_range(RangeVal rv) noexcept;
+
     [[nodiscard]] static Value from_closure(ClosureVal cv);
+
     [[nodiscard]] static Value from_struct_type(StructTypeVal sv);
+
     [[nodiscard]] static Value from_struct_instance(StructInstanceVal sv);
+
     [[nodiscard]] static Value from_enum(EnumVal ev);
+
     [[nodiscard]] static Value from_error(std::string type_name, Value inner);
+
     [[nodiscard]] static Value from_ast(std::shared_ptr<ast::Node> node);
+
     [[nodiscard]] static Value from_some(SomeVal sv);
+
     [[nodiscard]] static Value from_ref(RefVal rv);
+
     [[nodiscard]] static Value from_async(Value value);
+
     [[nodiscard]] static Value from_async_throw(Value error);
+
     [[nodiscard]] static Value from_async_call(Value callable, std::vector<Value> args,
                                                std::vector<std::string> arg_names,
                                                SourceSpan call_site,
@@ -319,73 +343,119 @@ class Value
     [[nodiscard]] int64_t as_int() const noexcept { return _int; }
     [[nodiscard]] double as_float() const noexcept { return _float; }
     [[nodiscard]] char32_t as_char() const noexcept { return _char; }
+
     [[nodiscard]] const std::string& as_string() const noexcept
     {
         static const std::string empty;
-        return _str ? *_str : empty;
+        auto payload = payload_as<std::string>();
+        return payload ? *payload : empty;
     }
-    [[nodiscard]] const RangeVal& as_range() const noexcept { return *_range; }
-    [[nodiscard]] ClosureVal& as_closure() { return *_closure; }
-    [[nodiscard]] const ClosureVal& as_closure() const { return *_closure; }
-    [[nodiscard]] const StructTypeVal& as_struct_type() const { return *_struct_type; }
-    [[nodiscard]] StructTypeVal& as_struct_type() { return *_struct_type; }
-    [[nodiscard]] StructInstanceVal& as_struct_instance() { return *_struct_inst; }
-    [[nodiscard]] const StructInstanceVal& as_struct_instance() const { return *_struct_inst; }
-    [[nodiscard]] EnumVal& as_enum() { return *_enum; }
-    [[nodiscard]] const EnumVal& as_enum() const { return *_enum; }
-    [[nodiscard]] const ErrorVal& as_error() const { return *_error; }
-    [[nodiscard]] const std::shared_ptr<ast::Node>& as_ast() const { return _ast_node; }
-    [[nodiscard]] SomeVal& as_some() { return *_some; }
-    [[nodiscard]] const SomeVal& as_some() const { return *_some; }
-    [[nodiscard]] RefVal& as_ref() { return *_ref; }
-    [[nodiscard]] const RefVal& as_ref() const { return *_ref; }
-    [[nodiscard]] AsyncVal& as_async() { return *_async; }
-    [[nodiscard]] const AsyncVal& as_async() const { return *_async; }
+
+    [[nodiscard]] const RangeVal& as_range() const noexcept { return *payload_as<RangeVal>(); }
+    [[nodiscard]] ClosureVal& as_closure() { return *payload_as<ClosureVal>(); }
+    [[nodiscard]] const ClosureVal& as_closure() const { return *payload_as<ClosureVal>(); }
+
+    [[nodiscard]] const StructTypeVal& as_struct_type() const
+    {
+        return *payload_as<StructTypeVal>();
+    }
+
+    [[nodiscard]] StructTypeVal& as_struct_type() { return *payload_as<StructTypeVal>(); }
+
+    [[nodiscard]] StructInstanceVal& as_struct_instance()
+    {
+        return *payload_as<StructInstanceVal>();
+    }
+
+    [[nodiscard]] const StructInstanceVal& as_struct_instance() const
+    {
+        return *payload_as<StructInstanceVal>();
+    }
+
+    [[nodiscard]] EnumVal& as_enum() { return *payload_as<EnumVal>(); }
+    [[nodiscard]] const EnumVal& as_enum() const { return *payload_as<EnumVal>(); }
+    [[nodiscard]] const ErrorVal& as_error() const { return *payload_as<ErrorVal>(); }
+    [[nodiscard]] std::shared_ptr<ast::Node> as_ast() const { return payload_as<ast::Node>(); }
+    [[nodiscard]] SomeVal& as_some() { return *payload_as<SomeVal>(); }
+    [[nodiscard]] const SomeVal& as_some() const { return *payload_as<SomeVal>(); }
+    [[nodiscard]] RefVal& as_ref() { return *payload_as<RefVal>(); }
+    [[nodiscard]] const RefVal& as_ref() const { return *payload_as<RefVal>(); }
+    [[nodiscard]] AsyncVal& as_async() { return *payload_as<AsyncVal>(); }
+    [[nodiscard]] const AsyncVal& as_async() const { return *payload_as<AsyncVal>(); }
 
     [[nodiscard]] std::vector<Value>& as_list()
     {
-        if (!_list) _list = std::make_shared<std::vector<Value>>();
-        return *_list;
+        auto payload = payload_as<std::vector<Value>>();
+        if (!payload)
+        {
+            payload = std::make_shared<std::vector<Value>>();
+            _payload = payload;
+        }
+        return *payload;
     }
+
     [[nodiscard]] const std::vector<Value>& as_list() const
     {
         static const std::vector<Value> empty;
-        return _list ? *_list : empty;
+        auto payload = payload_as<std::vector<Value>>();
+        return payload ? *payload : empty;
     }
+
     [[nodiscard]] std::map<std::string, Value>& as_named_tuple()
     {
-        if (!_tuple) _tuple = std::make_shared<std::map<std::string, Value>>();
-        return *_tuple;
+        auto payload = payload_as<std::map<std::string, Value>>();
+        if (!payload)
+        {
+            payload = std::make_shared<std::map<std::string, Value>>();
+            _payload = payload;
+        }
+        return *payload;
     }
+
     [[nodiscard]] const std::map<std::string, Value>& as_named_tuple() const
     {
         static const std::map<std::string, Value> empty;
-        return _tuple ? *_tuple : empty;
+        auto payload = payload_as<std::map<std::string, Value>>();
+        return payload ? *payload : empty;
     }
+
     [[nodiscard]] std::vector<std::pair<Value, Value>>& as_dict()
     {
-        if (!_dict) _dict = std::make_shared<std::vector<std::pair<Value, Value>>>();
-        return *_dict;
+        auto payload = payload_as<std::vector<std::pair<Value, Value>>>();
+        if (!payload)
+        {
+            payload = std::make_shared<std::vector<std::pair<Value, Value>>>();
+            _payload = payload;
+        }
+        return *payload;
     }
+
     [[nodiscard]] const std::vector<std::pair<Value, Value>>& as_dict() const
     {
         static const std::vector<std::pair<Value, Value>> empty;
-        return _dict ? *_dict : empty;
+        auto payload = payload_as<std::vector<std::pair<Value, Value>>>();
+        return payload ? *payload : empty;
     }
 
     // ── Semantics ─────────────────────────────────────────────────────────────
     [[nodiscard]] bool is_truthy() const noexcept;
+
     [[nodiscard]] std::string type_name() const noexcept;
+
     [[nodiscard]] std::string to_display() const;
+
     [[nodiscard]] std::string to_debug() const;
+
     [[nodiscard]] Value deep_clone() const;
 
     // ── Comparison ─────────────────────────────────────────────────────────────
     [[nodiscard]] bool operator==(const Value& o) const noexcept;
+
     [[nodiscard]] bool operator!=(const Value& o) const noexcept { return !(*this == o); }
+
     [[nodiscard]] std::partial_ordering operator<=>(const Value& o) const noexcept;
 
-  private:
+private:
     ValueKind _kind{ValueKind::Nil};
 
     // Immediate scalar fields
@@ -397,21 +467,14 @@ class Value
         char32_t _char;
     };
 
-    // Heap-allocated payloads (only one is active per kind)
-    std::shared_ptr<std::string> _str; // String / Path
-    std::shared_ptr<RangeVal> _range;
-    std::shared_ptr<ClosureVal> _closure;
-    std::shared_ptr<StructTypeVal> _struct_type;
-    std::shared_ptr<StructInstanceVal> _struct_inst;
-    std::shared_ptr<EnumVal> _enum;
-    std::shared_ptr<ErrorVal> _error;
-    ValueList _list;                      // List
-    ValueTuple _tuple;                    // NamedTuple
-    ValueDict _dict;                      // Dict
-    std::shared_ptr<ast::Node> _ast_node; // Ast
-    std::shared_ptr<SomeVal> _some;       // Some
-    std::shared_ptr<RefVal> _ref;         // Ref
-    std::shared_ptr<AsyncVal> _async;     // Async
+    // Non-scalar payload (kind-dependent).
+    std::shared_ptr<void> _payload;
+
+    template <typename T>
+    [[nodiscard]] std::shared_ptr<T> payload_as() const noexcept
+    {
+        return std::static_pointer_cast<T>(_payload);
+    }
 };
 
 class NativeCallResult

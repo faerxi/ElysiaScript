@@ -59,6 +59,10 @@ compile_commands.json
 *.swp
 .DS_Store
 
+# Local IDE / automation state
+.github/
+.idea/
+
 # vcpkg
 vcpkg_installed/
 
@@ -80,4 +84,4 @@ out/
 coverage/
 *.tsbuildinfo
 *.vsix
-vscode-elysiascript/test.ely
+Tools/VSCode/test.ely

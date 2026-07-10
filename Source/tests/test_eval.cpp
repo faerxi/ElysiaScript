@@ -1,5 +1,6 @@
 #include "diag/diagnostic.hpp"
 #include "diag/source_manager.hpp"
+#include "lang/eval/builtins.hpp"
 #include "lang/eval/evaluator.hpp"
 #include "lang/lexer/lexer.hpp"
 #include "lang/meta/dsl_expander.hpp"
@@ -51,6 +52,30 @@ static bool eval_throws(std::string_view src)
         return std::holds_alternative<ThrowSignal>(r.error());
     }
     return false;
+}
+
+TEST(Eval, BuiltinsRegisteredInGlobalEnv)
+{
+    DiagnosticEngine diag;
+    Evaluator evaluator{diag};
+    EXPECT_TRUE(evaluator.global_env()->lookup("Int").has_value());
+    EXPECT_TRUE(evaluator.global_env()->lookup("String").has_value());
+    EXPECT_TRUE(evaluator.global_env()->lookup("print").has_value());
+    EXPECT_TRUE(evaluator.global_env()->lookup("count").has_value());
+    EXPECT_TRUE(evaluator.global_env()->lookup("map").has_value());
+}
+
+TEST(Eval, RegisterBuiltinsWritesEnvironment)
+{
+    DiagnosticEngine diag;
+    Evaluator evaluator{diag};
+    auto env = Environment::make_root();
+    env->define_value_entity("probe", Value::nil());
+    EXPECT_TRUE(env->lookup("probe").has_value());
+    register_builtins(*env, evaluator);
+    EXPECT_TRUE(env->lookup("print").has_value());
+    EXPECT_TRUE(env->lookup("count").has_value());
+    EXPECT_TRUE(env->lookup("map").has_value());
 }
 
 TEST(Eval, GenericStructAngleTypeAnnotationRuns)
@@ -712,12 +737,20 @@ TEST(Eval, StandardDslExpansionPhase8)
     EXPECT_EQ(nested.kind(), ValueKind::Int);
     EXPECT_EQ(nested.as_int(), 11);
 
-    auto pipeline = eval_ok("let xs = #query {: from x in 1...5 where x > 1 order by "
-                            "{ a, b -> a > b } take 3 drop 1 select x + 10 :}; xs");
+    auto pipeline = eval_ok("let xs = #query {: from x in 1...5 where x > 1 select x + 10 order "
+                            "by x take 3 drop 1 :}; xs");
     ASSERT_EQ(pipeline.kind(), ValueKind::List);
     ASSERT_EQ(pipeline.as_list().size(), 2u);
-    EXPECT_EQ(pipeline.as_list()[0].as_int(), 14);
-    EXPECT_EQ(pipeline.as_list()[1].as_int(), 13);
+    EXPECT_EQ(pipeline.as_list()[0].as_int(), 13);
+    EXPECT_EQ(pipeline.as_list()[1].as_int(), 14);
+
+    auto tuple_source = eval_ok("let users = ((.name \"Amy\", .age 19), (.name \"Bob\", .age "
+                                "17), (.name \"Cora\", .age 26)); let xs = #query {: from u "
+                                "in users where u.age > 18 select u.name order by u.name :}; xs");
+    ASSERT_EQ(tuple_source.kind(), ValueKind::List);
+    ASSERT_EQ(tuple_source.as_list().size(), 2u);
+    EXPECT_EQ(tuple_source.as_list()[0].as_string(), "Amy");
+    EXPECT_EQ(tuple_source.as_list()[1].as_string(), "Cora");
 }
 
 TEST(Eval, CustomParserDslMacroRegistryPhase8)
@@ -3140,6 +3173,11 @@ TEST(Eval, QueryPipelineHelpersPhase6)
     ASSERT_EQ(default_sorted.as_list().size(), 3u);
     EXPECT_EQ(default_sorted.as_list()[0].as_string(), "a");
     EXPECT_EQ(default_sorted.as_list()[2].as_string(), "c");
+
+    auto key_sorted = eval_ok("sortBy(((.name \"Bob\"), (.name \"Amy\")), { x -> x.name })");
+    ASSERT_EQ(key_sorted.kind(), ValueKind::List);
+    ASSERT_EQ(key_sorted.as_list().size(), 2u);
+    EXPECT_EQ(key_sorted.as_list()[0].as_named_tuple().at("name").as_string(), "Amy");
 
     auto groups = eval_ok("groupBy((1, 2, 3, 4), { x -> x < 3 })");
     ASSERT_EQ(groups.kind(), ValueKind::List);

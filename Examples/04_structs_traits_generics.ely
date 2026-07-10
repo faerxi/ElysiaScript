@@ -1,0 +1,37 @@
+// 04_structs_traits_generics.ely
+// Structs, extensions, properties, traits, constrained generics.
+
+let Point2 = struct (.x Int, .y Int)
+let Pair = struct <forall T, forall U> (.first T, .second U)
+
+extend Point2 {
+    distance_to(.self Point2, .other Point2) -> Int {
+        let dx = self.x - other.x
+        let dy = self.y - other.y
+        dx * dx + dy * dy
+    }
+
+    sum { get { self.x + self.y } }
+}
+
+trait <forall T> Printable {
+    format(.self T) -> String
+}
+
+extend Point2 {
+    format(.self Point2) -> String {
+        "Point2(x {self.x}, y {self.y})"
+    }
+}
+
+let print_twice = func <any Printable T> (.x T) -> String {
+    let s = x.format()
+    "{s} | {s}"
+}
+
+let p0 = Point2(.x 0, .y 0)
+let p1 = Point2(.x 3, .y 4)
+let d = p0.distance_to(p1)
+let text = print_twice(p1)
+let q = p1.sum
+

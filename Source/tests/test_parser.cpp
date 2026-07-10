@@ -473,6 +473,53 @@ TEST(Parser, PipeExpr)
     ASSERT_TRUE(node->is<ast::PipeExpr>());
 }
 
+TEST(Parser, MultilinePipeExpr)
+{
+    auto node = parse_prog("let y = x\n    |> f");
+    ASSERT_TRUE(node->is<ast::Block>());
+    const auto& stmts = node->get<ast::Block>().stmts;
+    ASSERT_EQ(stmts.size(), 1u);
+    ASSERT_TRUE(stmts[0]->is<ast::LetDecl>());
+    const auto& let = stmts[0]->get<ast::LetDecl>();
+    ASSERT_TRUE(let.value);
+    EXPECT_TRUE(let.value->is<ast::PipeExpr>());
+}
+
+TEST(Parser, PipeExprWithTrailingClosureCall)
+{
+    auto node = parse_expr("xs |> map { $0 }");
+    ASSERT_TRUE(node->is<ast::PipeExpr>());
+    const auto& pipe = node->get<ast::PipeExpr>();
+    ASSERT_TRUE(pipe.right);
+    EXPECT_TRUE(pipe.right->is<ast::CallExpr>());
+}
+
+TEST(Parser, ClosureLetBeforePipeExpr)
+{
+    auto node = parse_prog("let double = { $0 * 2 }\n21 |> double");
+    ASSERT_TRUE(node->is<ast::Block>());
+    const auto& stmts = node->get<ast::Block>().stmts;
+    ASSERT_EQ(stmts.size(), 2u);
+    ASSERT_TRUE(stmts[0]->is<ast::LetDecl>());
+    ASSERT_TRUE(stmts[1]->is<ast::PipeExpr>());
+}
+
+TEST(Parser, OpenRangePipeExpr)
+{
+    auto node = parse_prog("let r = 1..\n    |> take 5");
+    ASSERT_TRUE(node->is<ast::Block>());
+    const auto& stmts = node->get<ast::Block>().stmts;
+    ASSERT_EQ(stmts.size(), 1u);
+    ASSERT_TRUE(stmts[0]->is<ast::LetDecl>());
+    const auto& let = stmts[0]->get<ast::LetDecl>();
+    ASSERT_TRUE(let.value);
+    ASSERT_TRUE(let.value->is<ast::PipeExpr>());
+    const auto& pipe = let.value->get<ast::PipeExpr>();
+    ASSERT_TRUE(pipe.left);
+    ASSERT_TRUE(pipe.left->is<ast::RangeExpr>());
+    EXPECT_FALSE(pipe.left->get<ast::RangeExpr>().end);
+}
+
 TEST(Parser, DslBlockExpressionCapturesTokens)
 {
     auto node = parse_expr("#query {: from x in users :}");

@@ -23,10 +23,14 @@ concept variant_visitor_returns = (std::is_invocable_r_v<R, Visitor&, Args> && .
 
 template <typename R, typename... Ts, typename... Fs>
     requires detail::variant_visitor_returns<R, overloads<Fs...>, Ts&...>
-R variant_visit(std::variant<Ts...>& variant, overloads<Fs...> visitor) {
-    if constexpr (std::is_void_v<R>) {
-        std::visit(visitor, variant);
-    } else {
+R variant_visit(std::variant<Ts...>& variant, overloads<Fs...> visitor)
+{
+    if constexpr (std::is_void_v<R>)
+    {
+        return std::visit(visitor, variant);
+    }
+    else
+    {
         return std::visit(visitor, variant);
     }
 }

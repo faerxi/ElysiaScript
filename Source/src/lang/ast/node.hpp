@@ -630,7 +630,7 @@ struct AssociatedTypeDecl
     NodePtr type; ///< concrete type expression bound to the name
 };
 
-/// `trait Name = TraitExpr` — a named trait combination (LANGUAGE_TYPE.md §6.4).
+/// `trait Name = TraitExpr` — a named trait combination (Docs/LANGUAGE_TYPE.md §6.4).
 /// Unlike structs/functions, traits are not first-class values, so combinations
 /// are named with `trait` (akin to a C++ namespace alias), not `let`.
 struct TraitAliasDecl

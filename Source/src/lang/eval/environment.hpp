@@ -25,31 +25,31 @@ class Environment : public std::enable_shared_from_this<Environment>
 
     // ── Binding API ───────────────────────────────────────────────────────────
     /// Define a runtime value entity in THIS scope.
-    void define_value_entity(const std::string& name, Value val, bool is_mut = false);
+    void define_value_entity(std::string const& name, Value val, bool is_mut = false);
 
     /// Define a new binding in THIS scope (errors if already defined here).
-    void define(const std::string& name, Value val, bool is_mut = false);
+    void define(std::string const& name, Value val, bool is_mut = false);
 
     /// Assign to an existing binding anywhere in the chain.
     /// Returns false if the name is not found or if the binding is not mutable.
-    bool assign(const std::string& name, Value val);
+    bool assign(std::string const& name, Value val);
 
     /// Define a local alias to a mutable binding in another environment.
     /// Used to implement `ref` parameters as shared writable slots.
-    bool define_alias(const std::string& local_name, Environment& source,
-                      const std::string& source_name);
+    bool define_alias(std::string const& local_name, Environment& source,
+                      std::string const& source_name);
 
     /// Look up a name; returns nullopt if not found anywhere in the chain.
-    [[nodiscard]] std::optional<Value> lookup(const std::string& name) const;
+    [[nodiscard]] std::optional<Value> lookup(std::string const& name) const;
 
     /// True if name is bound anywhere in the chain.
-    [[nodiscard]] bool has(const std::string& name) const;
+    [[nodiscard]] bool has(std::string const& name) const;
 
     /// True if name is bound anywhere in the chain and the binding is mutable.
-    [[nodiscard]] bool is_mutable_binding(const std::string& name) const;
+    [[nodiscard]] bool is_mutable_binding(std::string const& name) const;
 
     /// True if name is defined in THIS scope (not parent).
-    [[nodiscard]] bool has_local(const std::string& name) const;
+    [[nodiscard]] bool has_local(std::string const& name) const;
 
     /// True if this environment chain contains any mutable binding.
     [[nodiscard]] bool has_mutable_binding() const;

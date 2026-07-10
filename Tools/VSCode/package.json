@@ -2,7 +2,7 @@
   "name": "vscode-elysiascript",
   "displayName": "ElysiaScript",
   "description": "VS Code language support for ElysiaScript.",
-  "version": "0.3.5",
+  "version": "0.3.15",
   "publisher": "elysiascript",
   "license": "MIT",
   "engines": {
@@ -14,6 +14,7 @@
   ],
   "activationEvents": [
     "onLanguage:elysiascript",
+    "onStartupFinished",
     "onCommand:elysiascript.runFile",
     "onCommand:elysiascript.checkFile",
     "onCommand:elysiascript.openRepl",
@@ -88,7 +89,26 @@
           "type": "string",
           "default": "Build/Mac/Debug",
           "description": "Workspace-relative build directory used to auto-detect elysc."
+        },
+        "elysiaScript.enableSemanticHighlighting": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable extension-provided semantic token highlighting fallback. Keep on if TextMate highlighting fails on your machine."
+        },
+        "elysiaScript.maxDiagnostics": {
+          "type": "number",
+          "default": 200,
+          "minimum": 1,
+          "description": "Maximum number of diagnostics to display per file."
         }
+      }
+    },
+    "configurationDefaults": {
+      "files.associations": {
+        "*.ely": "elysiascript"
+      },
+      "[elysiascript]": {
+        "editor.semanticHighlighting.enabled": true
       }
     }
   },

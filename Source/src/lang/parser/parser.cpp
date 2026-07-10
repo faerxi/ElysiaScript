@@ -574,9 +574,11 @@ NodePtr Parser::parse_infix(NodePtr left, int min_bp)
             bool inclusive = check(TokenKind::DotDotDot);
             consume();
             NodePtr end_expr;
+            auto rhs_bp = infix_bp(_cur);
             // Check if there's an upper bound
             if (!check(TokenKind::Semicolon) && !check(TokenKind::RBrace) &&
-                !check(TokenKind::RParen) && !check(TokenKind::Comma) && !_at_eof)
+                !check(TokenKind::RParen) && !check(TokenKind::Comma) && !_at_eof &&
+                (!rhs_bp.valid || rhs_bp.left >= bp.right))
             {
                 end_expr = parse_expr(bp.right);
             }
@@ -1430,7 +1432,7 @@ NodePtr Parser::parse_generic_params()
     expect(TokenKind::Lt);
 
     GenericTypeParams gtp;
-    // Every parameter must carry an explicit introducer (LANGUAGE.md §11.1):
+    // Every parameter must carry an explicit introducer (Docs/LANGUAGE.md §11.1):
     //   forall Name              — unconstrained universal
     //   any TraitExpr Name       — trait-constrained (the `any` is required)
     // A single `where` clause may follow all parameters.
@@ -1481,7 +1483,7 @@ NodePtr Parser::parse_generic_params()
         }
     }
 
-    // A single `where` clause may follow all parameters (LANGUAGE_TYPE.md §8.4).
+    // A single `where` clause may follow all parameters (Docs/LANGUAGE_TYPE.md §8.4).
     if (match(TokenKind::Where))
     {
         gtp.where_clause = parse_where_clause();
@@ -1727,7 +1729,7 @@ NodePtr Parser::parse_trait_decl()
 
     std::string name = expect(TokenKind::Identifier).string_val;
 
-    // Named trait combination: `trait Name = TraitExpr` (LANGUAGE_TYPE.md §6.4).
+    // Named trait combination: `trait Name = TraitExpr` (Docs/LANGUAGE_TYPE.md §6.4).
     if (check(TokenKind::Eq))
     {
         if (type_params)
@@ -1752,7 +1754,7 @@ NodePtr Parser::parse_trait_decl()
         else if (check(TokenKind::Identifier) &&
                  (_lexer.peek().kind == TokenKind::LParen || _lexer.peek().kind == TokenKind::Lt))
         {
-            // Bare method declaration: `name(params) -> Ret` (LANGUAGE.md §10.1).
+            // Bare method declaration: `name(params) -> Ret` (Docs/LANGUAGE.md §10.1).
             m = parse_method_decl();
         }
         else
@@ -2408,7 +2410,7 @@ NodePtr Parser::parse_type_primary()
             return make_node(s, NamedTypeExpr{"()", {}});
         }
         // No arrow: a single parenthesized type is a grouping, e.g. the trait
-        // combinator `any (Comparable & Hashable)` (LANGUAGE_TYPE.md §5.2/§6.1).
+        // combinator `any (Comparable & Hashable)` (Docs/LANGUAGE_TYPE.md §5.2/§6.1).
         if (param_types.size() == 1 && !any_named)
         {
             return std::move(param_types[0]);

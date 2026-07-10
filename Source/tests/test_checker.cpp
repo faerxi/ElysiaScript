@@ -469,6 +469,8 @@ TEST(Checker, QueryPipelineHelpersPhase6)
 {
     check_ok("let xs = flatMap((1, 2), { x -> (x, x + 10) })");
     check_ok("let xs = sort((3, 1, 2), { a, b -> a < b })");
+    check_ok("let xs = sortBy(((.name \"Bob\"), (.name \"Amy\")), { x -> x.name })");
+    check_ok("let xs = (3, 1, 2) |> sort");
     check_ok("let xs = groupBy((1, 2, 3), { x -> x < 3 })");
     check_ok("let xs = zip((1, 2), (3, 4))");
     check_ok("let xs = take((1, 2, 3), 2)");
@@ -499,6 +501,10 @@ TEST(Checker, StandardDslExpansionPhase8)
 {
     check_ok("let r : ProcessResult?IOError = #shell {: printf hi :}");
     check_ok("let xs = #query {: from x in 1...3 where x > 1 select x + 1 :}");
+    check_ok("let users = ((.name \"Amy\", .age 19), (.name \"Bob\", .age 17));"
+             "let xs = #query {:\n from u in users\n where u.age > 18\n select u.name\n order by u.name\n:}");
+    check_ok("let users = ((.name \"Amy\", .age 19), (.name \"Bob\", .age 17));"
+             "let xs = #query {: from u in users where u.age > 18 select u.name order by u.name :}");
     check_ok("let first = if true { let xs = #query {: from x in 1...3 select x :}; at(xs, 0) }"
              " else { 0 }");
 }
@@ -517,8 +523,8 @@ TEST(Checker, MalformedRegisteredDslReportsExpansionDiagnosticPhase8)
     ASSERT_FALSE(h.diag.diagnostics().empty());
     EXPECT_EQ(h.diag.diagnostics().front().message,
               "parser DSL '#query' did not match grammar 'from $binding:ident in "
-              "$source:expr [where $predicate:expr] [order by $order:expr] [take "
-              "$take:expr] [drop $drop:expr] select $projection:expr'");
+              "$source:expr [where $predicate:expr] select $projection:expr [order "
+              "by $order:expr] [take $take:expr] [drop $drop:expr]'");
 }
 
 TEST(Checker, StandardMacroRegistryLoadsSourceDefinedParserDslsPhase8)
@@ -534,9 +540,9 @@ TEST(Checker, StandardMacroRegistryLoadsSourceDefinedParserDslsPhase8)
     const auto* query = registry.find_parser_dsl("query");
     ASSERT_NE(query, nullptr);
     EXPECT_EQ(query->grammar,
-              "from $binding:ident in $source:expr [where $predicate:expr] [order by "
-              "$order:expr] [take $take:expr] [drop $drop:expr] select "
-              "$projection:expr");
+              "from $binding:ident in $source:expr [where $predicate:expr] select "
+              "$projection:expr [order by $order:expr] [take $take:expr] [drop "
+              "$drop:expr]");
     EXPECT_FALSE(query->emit_input_template.empty());
     EXPECT_FALSE(query->emit_steps.empty());
     EXPECT_FALSE(query->emit_template.empty());
@@ -2059,7 +2065,7 @@ TEST(Checker, ParenGrouping_FuncTypeStillWorks)
     check_ok("let f : (Int) -> Int = func (.x Int) -> Int { x }");
 }
 
-// ── Named trait combinations (LANGUAGE_TYPE.md §6.4) ─────────────────────────
+// ── Named trait combinations (Docs/LANGUAGE_TYPE.md §6.4) ─────────────────────────
 
 TEST(Checker, TraitAlias_Conjunction_Ok)
 {
@@ -2215,7 +2221,7 @@ TEST(Checker, InferHole_GenericStructArg_Ok)
              " let x : Int = p.first");
 }
 
-// ── pack broadcast typing (LANGUAGE.md §8.8) ────────────────────────────────
+// ── pack broadcast typing (Docs/LANGUAGE.md §8.8) ────────────────────────────────
 
 TEST(Checker, PackBroadcast_BinaryScalar_Ok)
 {
@@ -2311,7 +2317,7 @@ TEST(Checker, PackBroadcast_RequiresPack_Fail)
     check_err("let xs : *Int = *(1 + 2)");
 }
 
-// ── where-clause constraint solving (LANGUAGE_TYPE.md §8.4) ───────────────────
+// ── where-clause constraint solving (Docs/LANGUAGE_TYPE.md §8.4) ───────────────────
 
 TEST(Checker, WhereClause_Conjunction_Ok)
 {
@@ -2391,7 +2397,7 @@ TEST(Checker, WhereClause_DisjunctionWithRelation_Fail)
               " (.x T, .y U) -> Int { 1 }; g((), 1)");
 }
 
-// ── Associated types (LANGUAGE_TYPE.md §8.5) ─────────────────────────────────
+// ── Associated types (Docs/LANGUAGE_TYPE.md §8.5) ─────────────────────────────────
 
 TEST(Checker, AssociatedType_Ok)
 {
@@ -2451,7 +2457,7 @@ TEST(Checker, AssociatedType_MethodReturnConformance_Fail)
     )");
 }
 
-// ── Generic parameter introducers (LANGUAGE.md §11.1) ────────────────────────
+// ── Generic parameter introducers (Docs/LANGUAGE.md §11.1) ────────────────────────
 
 TEST(Checker, GenericIntroducer_AllForall_Ok)
 {
@@ -2490,7 +2496,7 @@ TEST(Checker, GenericIntroducer_MixedAnyForall_Ok)
              " g(1, \"a\")");
 }
 
-// ── Combined predicate generic constraints (LANGUAGE_TYPE.md §6.1/§6.4) ───────
+// ── Combined predicate generic constraints (Docs/LANGUAGE_TYPE.md §6.1/§6.4) ───────
 
 TEST(Checker, GenericConstraint_Conjunction_Ok)
 {
@@ -2559,7 +2565,7 @@ TEST(Checker, GenericConstraint_TraitAlias_Fail)
               " let f = func <any ReadWrite S> (.x S) -> Int { 1 }; f(true)");
 }
 
-// ── where type (in)equality relations (LANGUAGE.md §11.4) ─────────────────────
+// ── where type (in)equality relations (Docs/LANGUAGE.md §11.4) ─────────────────────
 
 TEST(Checker, WhereClause_Inequality_Ok)
 {
@@ -2587,7 +2593,7 @@ TEST(Checker, WhereClause_Equality_Fail)
               " g(1, \"a\")");
 }
 
-// ── Generic struct type aliases / instantiation (LANGUAGE_TYPE.md §9.2) ───────
+// ── Generic struct type aliases / instantiation (Docs/LANGUAGE_TYPE.md §9.2) ───────
 
 TEST(Checker, GenericStructAlias_Instantiate_Ok)
 {
@@ -2649,7 +2655,7 @@ TEST(Checker, GenericStructAlias_InnerShadowTypeAnnotationDoesNotLeak_Ok)
              " let outer : Pair<Int, String> = Pair(.outer 1, .label \"outer\")");
 }
 
-// ── async must be the outermost qualifier (LANGUAGE_TYPE.md §4.4) ─────────────
+// ── async must be the outermost qualifier (Docs/LANGUAGE_TYPE.md §4.4) ─────────────
 
 TEST(Checker, AsyncOutermost_Nested_Fail)
 {
@@ -3638,7 +3644,7 @@ TEST(TypeInfo, TraitCombinators)
     EXPECT_EQ(comp.to_string(), "~A");
 }
 
-// ── Nominal trait conformance via extend (LANGUAGE.md §10.1–10.4) ─────────────
+// ── Nominal trait conformance via extend (Docs/LANGUAGE.md §10.1–10.4) ─────────────
 
 TEST(Checker, Conformance_SomeTrait_Ok)
 {

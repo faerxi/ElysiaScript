@@ -862,7 +862,16 @@ bool match_terms(const std::vector<GrammarTerm>& terms, TokenStream& stream, Cap
 std::optional<Captures> match_grammar(std::string_view grammar, std::span<const DslToken> tokens)
 {
     Captures captures;
-    TokenStream stream{tokens};
+    std::vector<DslToken> grammar_tokens;
+    grammar_tokens.reserve(tokens.size());
+    for (const auto& token : tokens)
+    {
+        if (token.kind != TokenKind::Semicolon)
+        {
+            grammar_tokens.push_back(token);
+        }
+    }
+    TokenStream stream{grammar_tokens};
     if (!match_terms(parse_grammar(grammar), stream, captures) || !stream.at_end())
     {
         return std::nullopt;

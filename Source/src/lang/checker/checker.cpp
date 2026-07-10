@@ -62,6 +62,7 @@ TypeInfo query_function_type(std::string_view name)
     if (name == "flatMap") return fn({pack_of("T"), fn({tv("T")}, TypeInfo::unknown())}, TypeInfo::unknown());
     if (name == "reduce") return fn({pack_of("T"), tv("U"), fn({tv("U"), tv("T")}, tv("U"))}, tv("U"));
     if (name == "sort") return fn({TypeInfo::unknown(), TypeInfo::unknown()}, TypeInfo::unknown());
+    if (name == "sortBy") return fn({pack_of("T"), fn({tv("T")}, tv("K"))}, pack_of("T"));
     if (name == "groupBy") return fn({pack_of("T"), fn({tv("T")}, tv("K"))}, TypeInfo::unknown());
     if (name == "zip") return fn({pack_of("T"), pack_of("U")}, TypeInfo::unknown());
     if (name == "take") return fn({pack_of("T"), TypeInfo::int_()}, pack_of("T"));
@@ -76,9 +77,9 @@ TypeInfo query_function_type(std::string_view name)
 
 void register_query_module_metadata(ModuleRegistry& registry)
 {
-    std::set<std::string> exports{"filter", "map", "flatMap", "reduce", "sort", "groupBy",
-                                  "zip", "take", "drop", "collect", "count", "first", "last",
-                                  "forEach"};
+    std::set<std::string> exports{"filter", "map", "flatMap", "reduce", "sort", "sortBy",
+                                  "groupBy", "zip", "take", "drop", "collect", "count",
+                                  "first", "last", "forEach"};
     std::unordered_map<std::string, TypeInfo> export_types;
     for (const auto& name : exports)
     {
@@ -1520,7 +1521,7 @@ TypeInfo TypeChecker::from_type_node(const ast::Node* node, const TypeEnv* env) 
                 {
                     // `A | B` is a value-level union when both sides are concrete, but a
                     // trait disjunction (predicate) when both sides are traits
-                    // (LANGUAGE_TYPE.md §6.2).
+                    // (Docs/LANGUAGE_TYPE.md §6.2).
                     auto l = from_type_node(d.left.get(), env);
                     auto r = from_type_node(d.right.get(), env);
                     if (l.is_predicate() && r.is_predicate())
@@ -2192,10 +2193,10 @@ bool TypeChecker::is_assignable(const TypeInfo& from, const TypeInfo& to) const
         }
         return true;
     }
-    // async T — `async` propagates implicitly (LANGUAGE_TYPE.md §4.4):
+    // async T — `async` propagates implicitly (Docs/LANGUAGE_TYPE.md §4.4):
     // a plain value of type T is assignable to `async T`.
     if (to.kind() == TypeInfo::Kind::Async && is_assignable(from, to.inner())) return true;
-    // Ownership qualifiers wrap implicitly (LANGUAGE_TYPE.md §4.5): a value of
+    // Ownership qualifiers wrap implicitly (Docs/LANGUAGE_TYPE.md §4.5): a value of
     // type T may initialize an `owned`/`shared`/`weak` binding of T.  An
     // existing reference of any ownership mode may also re-bind to another.
     if ((to.kind() == TypeInfo::Kind::Owned || to.kind() == TypeInfo::Kind::Shared ||
@@ -2296,7 +2297,7 @@ void TypeChecker::check_type_positions(const ast::Node* node, bool storage, bool
                 }
                 else if constexpr (std::is_same_v<T, AsyncTypeExpr>)
                 {
-                    // LANGUAGE_TYPE.md §4.4: `async` must be the outermost qualifier.
+                    // Docs/LANGUAGE_TYPE.md §4.4: `async` must be the outermost qualifier.
                     if (!outermost)
                     {
                         _diag.error(node->span,
@@ -2593,6 +2594,23 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                         _pack_broadcast_used_pack = true;
                         return t->inner();
                     }
+                    if (_in_pack_broadcast && t->kind() == TypeInfo::Kind::Positional)
+                    {
+                        _pack_broadcast_used_pack = true;
+                        const auto& elems = t->type_list();
+                        if (elems.empty())
+                        {
+                            return TypeInfo::unknown();
+                        }
+                        for (const auto& elem : elems)
+                        {
+                            if (elem != elems.front())
+                            {
+                                return TypeInfo::unknown();
+                            }
+                        }
+                        return elems.front();
+                    }
                     if (env.is_type_binding(d.name))
                     {
                         return TypeInfo::type_value(read_type(*t));
@@ -2852,7 +2870,7 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                         _entities.define_type(*trait_env, at.name, std::move(resolved));
                     }
                 }
-                // Collect required method names for conformance (LANGUAGE.md §10.4).
+                // Collect required method names for conformance (Docs/LANGUAGE.md §10.4).
                 std::set<std::string> trait_members;
                 std::set<std::string> trait_methods;
                 for (const auto& m : d.members)
@@ -2887,7 +2905,7 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                         }
                     }
                 }
-                // Associated types must be concrete (LANGUAGE_TYPE.md §8.5).
+                // Associated types must be concrete (Docs/LANGUAGE_TYPE.md §8.5).
                 for (const auto& m : d.members)
                 {
                     if (m && m->template is<AssociatedTypeDecl>())
@@ -2901,7 +2919,7 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
             [&](const TraitAliasDecl& d)
             {
                 // `trait Name = TraitExpr` — bind a name to a trait predicate
-                // (LANGUAGE_TYPE.md §6.4).  The right-hand side must be a predicate.
+                // (Docs/LANGUAGE_TYPE.md §6.4).  The right-hand side must be a predicate.
                 if (env.contains_local(d.name) || _user_declared_traits.contains(d.name) ||
                     _trait_aliases.contains(d.name))
                 {
@@ -2995,7 +3013,7 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
 
                 // Register trait conformance for concrete extensions: collect the
                 // method names provided for the target type, then mark every trait
-                // whose required methods are all satisfied (LANGUAGE.md §10.4).
+                // whose required methods are all satisfied (Docs/LANGUAGE.md §10.4).
                 std::string tn = name_of_type(from_type_node(d.target_type.get(), local.get()));
                 const bool is_trait_scoped =
                     !constrained_trait.empty() && !constrained_param.empty() &&
@@ -3308,7 +3326,8 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
             {
                 TypeInfo left_t = infer(*d.left, env);
                 auto call_result = [&](const TypeInfo& callee_t,
-                                       std::vector<TypeInfo> arg_types) -> TypeInfo
+                                       std::vector<TypeInfo> arg_types,
+                                       std::string_view callee_name = {}) -> TypeInfo
                 {
                     if (callee_t.kind() != TypeInfo::Kind::Func)
                     {
@@ -3324,7 +3343,11 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                         }
                     }
                     const auto& param_types = callee_t.type_list();
-                    if (!param_types.empty() && arg_types.size() != param_types.size())
+                    bool uses_default_sort_comparator = callee_name == "sort" &&
+                                                        arg_types.size() == 1 &&
+                                                        param_types.size() == 2;
+                    if (!param_types.empty() && arg_types.size() != param_types.size() &&
+                        !uses_default_sort_comparator)
                     {
                         _diag.error(d.right ? d.right->span : SourceSpan{},
                                     "wrong number of pipe arguments: expected " +
@@ -3358,14 +3381,20 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
 
                 if (d.right && d.right->template is<Ident>())
                 {
+                    const auto& ident = d.right->template get<Ident>();
                     TypeInfo callee_t = infer(*d.right, env);
-                    return call_result(callee_t, {left_t});
+                    return call_result(callee_t, {left_t}, ident.name);
                 }
                 if (d.right && d.right->template is<CallExpr>())
                 {
                     const auto& call = d.right->template get<CallExpr>();
                     TypeInfo callee_t =
                         call.callee ? infer(*call.callee, env) : TypeInfo::unknown();
+                    std::string_view callee_name;
+                    if (call.callee && call.callee->template is<Ident>())
+                    {
+                        callee_name = call.callee->template get<Ident>().name;
+                    }
                     std::vector<TypeInfo> arg_types;
                     bool placed = false;
                     for (const auto& arg : call.args)
@@ -3385,7 +3414,7 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                     {
                         arg_types.insert(arg_types.begin(), left_t);
                     }
-                    return call_result(callee_t, arg_types);
+                    return call_result(callee_t, arg_types, callee_name);
                 }
                 infer(*d.right, env);
                 return TypeInfo::unknown();
@@ -4163,7 +4192,7 @@ void TypeChecker::check_let_decl(const ast::LetDecl& d, TypeEnv& env)
     }
 
     // Generic struct declaration: `let Pair = struct <forall T, U> (...)` —
-    // register it for later explicit instantiation (LANGUAGE_TYPE.md §9.2).
+    // register it for later explicit instantiation (Docs/LANGUAGE_TYPE.md §9.2).
     if (d.value && d.value->is<StructExpr>())
     {
         const auto& se = d.value->get<StructExpr>();
@@ -4233,7 +4262,7 @@ void TypeChecker::check_let_decl(const ast::LetDecl& d, TypeEnv& env)
 
     // Tag a (non-generic) struct value with its binding name so that the
     // resulting named tuple carries nominal identity for trait conformance
-    // (LANGUAGE.md §10.4).
+    // (Docs/LANGUAGE.md §10.4).
     if (d.value && d.value->is<StructExpr>() && inferred.kind() == TypeInfo::Kind::NamedTuple)
     {
         inferred = TypeInfo::named_tuple(d.name, inferred.fields());
@@ -4764,7 +4793,7 @@ TypeInfo TypeChecker::infer_call(const ast::CallExpr& d, TypeEnv& env)
     if (callee_t.is_unknown()) return TypeInfo::unknown();
 
     // Struct construction: calling a struct type object yields a value of that
-    // struct type (LANGUAGE_TYPE.md §9.2 — `IntStringPair(first 42, ...)`).
+    // struct type (Docs/LANGUAGE_TYPE.md §9.2 — `IntStringPair(first 42, ...)`).
     if (callee_t.kind() == TypeInfo::Kind::NamedTuple)
     {
         const auto& flds = callee_t.fields();

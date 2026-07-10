@@ -1,5 +1,7 @@
 #include "environment.hpp"
 
+#include <ranges>
+
 namespace elysc
 {
 
@@ -15,19 +17,19 @@ std::shared_ptr<Environment> Environment::make_child(std::shared_ptr<Environment
     return env;
 }
 
-void Environment::define_value_entity(const std::string& name, Value val, bool is_mut)
+void Environment::define_value_entity(std::string const& name, Value val, bool is_mut)
 {
     auto slot = std::make_shared<Slot>(std::move(val), is_mut);
     std::scoped_lock lock(_mutex);
     _bindings.insert_or_assign(name, std::move(slot));
 }
 
-void Environment::define(const std::string& name, Value val, bool is_mut)
+void Environment::define(std::string const& name, Value val, bool is_mut)
 {
     define_value_entity(name, std::move(val), is_mut);
 }
 
-bool Environment::assign(const std::string& name, Value val)
+bool Environment::assign(std::string const& name, Value val)
 {
     auto* env = this;
     while (env)
@@ -55,8 +57,8 @@ bool Environment::assign(const std::string& name, Value val)
     return false;
 }
 
-bool Environment::define_alias(const std::string& local_name, Environment& source,
-                               const std::string& source_name)
+bool Environment::define_alias(std::string const& local_name, Environment& source,
+                               std::string const& source_name)
 {
     auto* env = &source;
     while (env)
@@ -87,9 +89,9 @@ bool Environment::define_alias(const std::string& local_name, Environment& sourc
     return false;
 }
 
-std::optional<Value> Environment::lookup(const std::string& name) const
+std::optional<Value> Environment::lookup(std::string const& name) const
 {
-    const auto* env = this;
+    auto const* env = this;
     while (env)
     {
         std::shared_ptr<Slot> slot;
@@ -110,9 +112,9 @@ std::optional<Value> Environment::lookup(const std::string& name) const
     return std::nullopt;
 }
 
-bool Environment::has(const std::string& name) const
+bool Environment::has(std::string const& name) const
 {
-    const auto* env = this;
+    auto const* env = this;
     while (env)
     {
         {
@@ -127,9 +129,9 @@ bool Environment::has(const std::string& name) const
     return false;
 }
 
-bool Environment::is_mutable_binding(const std::string& name) const
+bool Environment::is_mutable_binding(std::string const& name) const
 {
-    const auto* env = this;
+    auto const* env = this;
     while (env)
     {
         std::shared_ptr<Slot> slot;
@@ -150,7 +152,7 @@ bool Environment::is_mutable_binding(const std::string& name) const
     return false;
 }
 
-bool Environment::has_local(const std::string& name) const
+bool Environment::has_local(std::string const& name) const
 {
     std::scoped_lock lock(_mutex);
     return _bindings.contains(name);
@@ -158,19 +160,19 @@ bool Environment::has_local(const std::string& name) const
 
 bool Environment::has_mutable_binding() const
 {
-    const auto* env = this;
+    auto const* env = this;
     while (env)
     {
         std::vector<std::shared_ptr<Slot>> slots;
         {
             std::scoped_lock lock(env->_mutex);
             slots.reserve(env->_bindings.size());
-            for (const auto& [_, slot] : env->_bindings)
+            for (auto const& slot : env->_bindings | std::views::values)
             {
                 slots.push_back(slot);
             }
         }
-        for (const auto& slot : slots)
+        for (auto const& slot : slots)
         {
             std::scoped_lock lock(slot->mutex);
             if (slot->is_mut)

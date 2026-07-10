@@ -6,7 +6,7 @@ import * as vscode from 'vscode';
 
 const languageId = 'elysiascript';
 const diagnosticCollection = vscode.languages.createDiagnosticCollection('elysiascript');
-const semanticTokenTypes = ['keyword', 'type', 'number', 'string', 'property', 'function', 'macro'];
+const semanticTokenTypes = ['comment', 'keyword', 'type', 'number', 'string', 'property', 'function', 'operator', 'macro'];
 const semanticLegend = new vscode.SemanticTokensLegend(semanticTokenTypes);
 
 interface ParsedDiagnostic {
@@ -26,7 +26,15 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(vscode.commands.registerCommand('elysiascript.runSelection', runSelection));
   context.subscriptions.push(vscode.languages.registerDocumentSymbolProvider({ language: languageId }, new ElysiaDocumentSymbolProvider()));
   context.subscriptions.push(vscode.languages.registerHoverProvider({ language: languageId }, new ElysiaHoverProvider()));
-  context.subscriptions.push(vscode.languages.registerDocumentSemanticTokensProvider({ language: languageId }, new ElysiaSemanticTokensProvider(), semanticLegend));
+  if (getConfig().get<boolean>('enableSemanticHighlighting', true)) {
+    context.subscriptions.push(vscode.languages.registerDocumentSemanticTokensProvider({ language: languageId }, new ElysiaSemanticTokensProvider(), semanticLegend));
+  }
+
+  for (const document of vscode.workspace.textDocuments) {
+    if (shouldForceElysiaLanguage(document)) {
+      void vscode.languages.setTextDocumentLanguage(document, languageId);
+    }
+  }
 
   context.subscriptions.push(vscode.workspace.onDidSaveTextDocument((document) => {
     if (isElysiaDocument(document) && getConfig().get<boolean>('diagnosticsOnSave', true)) {
@@ -35,6 +43,10 @@ export function activate(context: vscode.ExtensionContext): void {
   }));
 
   context.subscriptions.push(vscode.workspace.onDidOpenTextDocument((document) => {
+    if (shouldForceElysiaLanguage(document)) {
+      void vscode.languages.setTextDocumentLanguage(document, languageId);
+      return;
+    }
     if (isElysiaDocument(document) && getConfig().get<boolean>('diagnosticsOnOpen', false)) {
       void updateDiagnostics(document);
     }
@@ -176,6 +188,12 @@ function isElysiaDocument(document: vscode.TextDocument): boolean {
   return document.languageId === languageId || document.uri.fsPath.endsWith('.ely');
 }
 
+function shouldForceElysiaLanguage(document: vscode.TextDocument): boolean {
+  return document.uri.scheme === 'file'
+    && document.uri.fsPath.endsWith('.ely')
+    && document.languageId !== languageId;
+}
+
 function getTerminal(): vscode.Terminal {
   return vscode.window.terminals.find((terminal) => terminal.name === 'ElysiaScript')
     ?? vscode.window.createTerminal('ElysiaScript');
@@ -268,7 +286,10 @@ class ElysiaSemanticTokensProvider implements vscode.DocumentSemanticTokensProvi
     for (let lineNumber = 0; lineNumber < document.lineCount; lineNumber += 1) {
       const line = document.lineAt(lineNumber).text;
       for (const token of semanticTokensFromLine(line, lineNumber)) {
-        builder.push(token.line, token.start, token.length, semanticTokenTypes.indexOf(token.type));
+        const typeIndex = semanticTokenTypes.indexOf(token.type);
+        if (typeIndex >= 0) {
+          builder.push(token.line, token.start, token.length, typeIndex, 0);
+        }
       }
     }
 
@@ -285,19 +306,26 @@ interface SemanticToken {
 
 function semanticTokensFromLine(text: string, line: number): SemanticToken[] {
   const tokens: SemanticToken[] = [];
-  const stripped = stripLineComment(text);
+
+  const commentIndex = text.indexOf('//');
+  const code = commentIndex >= 0 ? text.slice(0, commentIndex) : text;
+  if (commentIndex >= 0) {
+    tokens.push({ line, start: commentIndex, length: text.length - commentIndex, type: 'comment' });
+  }
+
   const patterns: Array<[RegExp, string]> = [
-    [/\b(if|else|guard|match|case|return|throw|try|catch|await|and|or|not|let|static|intrinsic|use|func|struct|enum|trait|extend|associated|module|import|export|macro|where|forall|mut|ref|owned|shared|weak|async|some|any)\b/g, 'keyword'],
-    [/\b(Int|Float|String|Bool|Char|Path|Nil|Type|IOError|ProcessResult|[A-Z][A-Za-z0-9_]*)\b/g, 'type'],
-    [/\b[0-9]+(?:\.[0-9]+)?\b/g, 'number'],
+    [/\b(let|static|intrinsic|use|func|struct|enum|trait|extend|associated|module|import|export|macro|where|forall|if|else|guard|match|case|return|throw|try|catch|await|and|or|not|mut|ref|owned|shared|weak|async|some|any|inout)\b/g, 'keyword'],
+    [/\b(Int|Float|String|Bool|Char|Path|Nil|Type|IOError|ProcessResult|DeclNode|ExprNode|StmtNode|TypeNode|PatternNode|ASTNode|TokenStream|[A-Z][A-Za-z0-9_]*)\b/g, 'type'],
+    [/\b(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\b|\b[0-9]+\b/g, 'number'],
     [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, 'string'],
     [/\.[A-Za-z_][A-Za-z0-9_]*\b|\.[0-9]+\b/g, 'property'],
     [/#[A-Za-z_][A-Za-z0-9_.]*\b|@[A-Za-z_][A-Za-z0-9_.]*\b/g, 'macro'],
+    [/\|>|->|=>|\.\.\.|\.\.|\?\?|\?\.|==|!=|<=|>=|\+=|-=|\*=|\/=|%=|=|<|>|\+|-(?!>)|\*|\/|%|\?|!|\||&|~/g, 'operator'],
     [/\b([A-Za-z_][A-Za-z0-9_]*)\s*(?=\()/g, 'function']
   ];
 
   for (const [pattern, type] of patterns) {
-    for (const match of stripped.matchAll(pattern)) {
+    for (const match of code.matchAll(pattern)) {
       if (match.index === undefined) continue;
       const value = match[1] ?? match[0];
       const start = match.index + match[0].indexOf(value);
@@ -319,11 +347,6 @@ function withoutOverlaps(tokens: SemanticToken[]): SemanticToken[] {
   }
 
   return result;
-}
-
-function stripLineComment(text: string): string {
-  const index = text.indexOf('//');
-  return index >= 0 ? text.slice(0, index) : text;
 }
 
 function symbolFromLine(line: vscode.TextLine): vscode.DocumentSymbol | undefined {

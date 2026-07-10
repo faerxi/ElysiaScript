@@ -19,6 +19,48 @@ Treat warnings as errors in CI:
 - **Debug/CI**: sanitizers enabled (`address`, `undefined`)
 - **Release**: optimized (`-O3`) and optionally LTO
 
+### CMake test dependency
+GoogleTest is tracked as a repository submodule at `ThirdParty/googletest` and built from source
+with the active compiler by default. This avoids ABI mismatches on macOS when the project is
+compiled with GCC 16 but a package-manager GTest was built with AppleClang/libc++.
+
+Recommended configure command:
+
+```sh
+cmake -S . -B Build/Mac/Debug \
+    -DCMAKE_BUILD_TYPE=Debug \
+    -DCMAKE_C_COMPILER=/opt/homebrew/bin/gcc-16 \
+    -DCMAKE_CXX_COMPILER=/opt/homebrew/bin/g++-16 \
+    -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+```
+
+After cloning the repository, initialize submodules before configuring tests:
+
+```sh
+git submodule update --init --recursive
+```
+
+If the machine cannot use the submodule checkout, provide a local GoogleTest source checkout
+explicitly:
+
+```sh
+cmake -S . -B Build/Mac/Debug \
+    -DELYSC_GTEST_SOURCE_DIR=/path/to/googletest
+```
+
+To configure only the compiler executable while offline, disable tests temporarily:
+
+```sh
+cmake -S . -B Build/Mac/Debug -DELYSC_BUILD_TESTS=OFF
+```
+
+Using an installed GTest package is opt-in and should only be used when it was built with a
+compatible compiler and C++ standard library:
+
+```sh
+cmake -S . -B Build/Mac/Debug -DELYSC_USE_SYSTEM_GTEST=ON
+```
+
 ---
 
 ## Formatting (Mandatory)

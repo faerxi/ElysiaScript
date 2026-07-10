@@ -25,6 +25,7 @@ export intrinsic let map : (*T, (T) -> U) -> *U
 export intrinsic let flatMap : (*T, (T) -> *U) -> *U
 export intrinsic let reduce : (*T, U, (U, T) -> U) -> U
 export intrinsic let sort : (*T, (T, T) -> Bool) -> *T
+export intrinsic let sortBy : (*T, (T) -> K) -> *T
 export intrinsic let groupBy : (*T, (T) -> K) -> *(.key K, .values *T)
 export intrinsic let zip : (*T, *U) -> *(T, U)
 export intrinsic let take : (*T, Int) -> *T

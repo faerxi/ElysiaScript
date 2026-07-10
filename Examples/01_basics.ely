@@ -1,0 +1,35 @@
+// 01_basics.ely
+// Basic expressions, bindings, mutability, blocks, tuples/lists, dictionaries.
+
+let x = 42
+let pi = 3.14159
+let ok = true
+let home = '~/Documents'
+
+let score = 87
+let grade =
+    if score >= 90 { "A" }
+    else if score >= 80 { "B" }
+    else if score >= 70 { "C" }
+    else { "F" }
+
+let total = {
+    let a = 10
+    let b = 20
+    a + b
+}
+
+let counter : mut Int = 0
+counter = counter + 1
+
+// Positional list (pack)
+let xs : *Int = (1, 2, 3, 4, 5)
+let ys = *(xs * 2) // 2, 4, 6, 8, 10
+
+// Named tuple
+let user = (.name "Alice", .age 18, .city "Taipei")
+let user_label = "{user.name} ({user.age})"
+
+// Dictionary
+let phone_code = ["TW" 886, "JP" 81, "US" 1]
+

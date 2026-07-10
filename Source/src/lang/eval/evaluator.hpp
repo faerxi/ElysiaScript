@@ -75,8 +75,8 @@ class Evaluator
     [[nodiscard]] std::set<std::string> module_internals() const;
 
     /// Evaluate a node in the given environment.
-    [[nodiscard]] EvalResult eval(const ast::Node& node, Environment& env);
-    [[nodiscard]] EvalResult eval(const ast::NodePtr& node, Environment& env);
+    [[nodiscard]] EvalResult eval(ast::Node const& node, Environment& env);
+    [[nodiscard]] EvalResult eval(ast::NodePtr const& node, Environment& env);
 
     /// Evaluate a whole program block and return the last value.
     [[nodiscard]] EvalResult eval_program(ast::NodePtr program);
@@ -89,29 +89,29 @@ class Evaluator
 
   private:
     // ── Expression evaluation ─────────────────────────────────────────────────
-    [[nodiscard]] EvalResult eval_block(const ast::Block&, Environment&);
-    [[nodiscard]] EvalResult eval_let_decl(const ast::LetDecl&, Environment&);
-    [[nodiscard]] EvalResult eval_func_expr(const ast::FuncExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_struct_expr(const ast::StructExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_call(const ast::CallExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_field(const ast::FieldAccess&, Environment&);
-    [[nodiscard]] EvalResult eval_if(const ast::IfExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_guard(const ast::GuardExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_guard_let(const ast::GuardLetExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_match(const ast::MatchExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_try(const ast::TryExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_catch(const ast::CatchExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_pipe(const ast::PipeExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_binop(const ast::BinExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_unop(const ast::UnExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_string_lit(const ast::StringLit&, Environment&);
-    [[nodiscard]] EvalResult eval_tuple_lit(const ast::TupleLit&, Environment&);
-    [[nodiscard]] EvalResult eval_dict_lit(const ast::DictLit&, Environment&);
-    [[nodiscard]] EvalResult eval_closure(const ast::ClosureExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_case_closure(const ast::CaseClosure&, Environment&);
-    [[nodiscard]] EvalResult eval_range(const ast::RangeExpr&, Environment&);
-    [[nodiscard]] EvalResult eval_pack_broadcast(const ast::PackBroadcast&, Environment&);
-    [[nodiscard]] EvalResult eval_assign(const ast::AssignExpr&, Environment&);
+    [[nodiscard]] EvalResult eval_block(ast::Block const&, Environment&);
+    [[nodiscard]] EvalResult eval_let_decl(ast::LetDecl const&, Environment&);
+    [[nodiscard]] EvalResult eval_func_expr(ast::FuncExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_struct_expr(ast::StructExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_call(ast::CallExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_field(ast::FieldAccess const&, Environment&);
+    [[nodiscard]] EvalResult eval_if(ast::IfExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_guard(ast::GuardExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_guard_let(ast::GuardLetExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_match(ast::MatchExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_try(ast::TryExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_catch(ast::CatchExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_pipe(ast::PipeExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_binop(ast::BinExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_unop(ast::UnExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_string_lit(ast::StringLit const&, Environment&);
+    [[nodiscard]] EvalResult eval_tuple_lit(ast::TupleLit const&, Environment&);
+    [[nodiscard]] EvalResult eval_dict_lit(ast::DictLit const&, Environment&);
+    [[nodiscard]] EvalResult eval_closure(ast::ClosureExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_case_closure(ast::CaseClosure const&, Environment&);
+    [[nodiscard]] EvalResult eval_range(ast::RangeExpr const&, Environment&);
+    [[nodiscard]] EvalResult eval_pack_broadcast(ast::PackBroadcast const&, Environment&);
+    [[nodiscard]] EvalResult eval_assign(ast::AssignExpr const&, Environment&);
 
     // ── Call helpers ──────────────────────────────────────────────────────────
     [[nodiscard]] EvalResult call_closure(ClosureVal& fn, std::vector<Value> args,
@@ -122,7 +122,7 @@ class Evaluator
     [[nodiscard]] EvalResult call_struct_type(StructTypeVal& st, std::vector<Value> args,
                                               std::vector<std::string> arg_names);
     [[nodiscard]] EvalResult launch_async(Value& value, SourceSpan span);
-    [[nodiscard]] AsyncRunPolicy select_async_run_policy(const AsyncVal& async) const;
+    [[nodiscard]] AsyncRunPolicy select_async_run_policy(AsyncVal const& async) const;
     [[nodiscard]] EvalResult dispatch_async_task(AsyncVal& async, SourceSpan span, bool wait);
     [[nodiscard]] EvalResult run_async_task_inline(AsyncVal& async, SourceSpan span);
     [[nodiscard]] EvalResult start_async_task_host_worker(AsyncVal& async, SourceSpan span,
@@ -157,37 +157,37 @@ class Evaluator
     [[nodiscard]] EvalResult execute_async_task_body(AsyncTaskPayload payload,
                                                      std::shared_ptr<AsyncTaskTerminal> terminal,
                                                      SourceSpan span);
-    void apply_async_terminal(AsyncVal& async, const std::shared_ptr<AsyncTaskTerminal>& terminal);
+    void apply_async_terminal(AsyncVal& async, std::shared_ptr<AsyncTaskTerminal> const& terminal);
 
     // ── Method dispatch (extend / trait / some) ─────────────────────────────
     /// Dispatch `receiver.name(args)` against vtables, the extend method
     /// registry, struct/tuple closure fields, or a UFCS free function.
-    [[nodiscard]] EvalResult dispatch_method(Value receiver, const std::string& name,
+    [[nodiscard]] EvalResult dispatch_method(Value receiver, std::string const& name,
                                              std::vector<Value> args,
                                              std::vector<std::string> arg_names, SourceSpan span,
                                              Environment& env);
     /// Dispatch `Trait.method(receiver, args...)` against the named trait only.
-    [[nodiscard]] EvalResult dispatch_trait_method(Value receiver, const std::string& trait,
-                                                   const std::string& name, std::vector<Value> args,
+    [[nodiscard]] EvalResult dispatch_trait_method(Value receiver, std::string const& trait,
+                                                   std::string const& name, std::vector<Value> args,
                                                    std::vector<std::string> arg_names,
                                                    SourceSpan span);
     /// Apply a `let` type annotation at runtime: box into `some`, or wrap in an
     /// owned/shared/weak ARC reference.  No-op for plain annotations.
     [[nodiscard]] Value coerce_to_annotation(Value v, const ast::Node* annot);
-    [[nodiscard]] Value coerce_to_annotation(Value v, const RuntimeTypeAnnotation& annot);
+    [[nodiscard]] Value coerce_to_annotation(Value v, RuntimeTypeAnnotation const& annot);
 
     // ── Pattern matching ──────────────────────────────────────────────────────
-    [[nodiscard]] bool match_pattern(const ast::Node& pat, const Value& val, Environment& out_env);
-    [[nodiscard]] bool value_matches_type_pattern(const Value& val,
+    [[nodiscard]] bool match_pattern(ast::Node const& pat, Value const& val, Environment& out_env);
+    [[nodiscard]] bool value_matches_type_pattern(Value const& val,
                                                   const ast::Node* type_expr) const;
-    [[nodiscard]] bool value_implements_trait(const Value& val, const std::string& trait) const;
+    [[nodiscard]] bool value_implements_trait(Value const& val, std::string const& trait) const;
 
     // ── Arithmetic helpers ────────────────────────────────────────────────────
-    [[nodiscard]] EvalResult numeric_binop(std::string_view op, const Value& lhs, const Value& rhs,
+    [[nodiscard]] EvalResult numeric_binop(std::string_view op, Value const& lhs, Value const& rhs,
                                            SourceSpan span);
 
     // ── Module support ─────────────────────────────────────────────────────
-    [[nodiscard]] EvalResult eval_import(const ast::ImportDecl&, Environment&);
+    [[nodiscard]] EvalResult eval_import(ast::ImportDecl const&, Environment&);
 
     // ── Entity definition helpers ───────────────────────────────────────────
     struct EntityDefinitions
@@ -200,7 +200,7 @@ class Evaluator
         void define_trait_extension_method(std::string trait_name, std::string method_name,
                                            Value method);
         void define_trait_impl(std::string type_name, std::string trait_name);
-        void derive_trait_impls_from_methods(const std::string& type_name);
+        void derive_trait_impls_from_methods(std::string const& type_name);
 
       private:
         Evaluator& _evaluator;

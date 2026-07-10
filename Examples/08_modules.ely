@@ -1,0 +1,19 @@
+// 08_modules.ely
+// Module/import/visibility examples in one file for quick reference.
+
+module MyApp.Core
+
+import MyApp.Utils.Strings
+import MyApp.Utils.Math.add
+import MyApp.Utils.* as Utils
+
+export let run = func () -> String {
+    import MyApp.Env.Config as Config
+    let base = add(1, 2)
+    let title = Strings.trim("  hello  ")
+    "{title}:{base}:{Config.mode()}"
+}
+
+internal let helper = func (.x Int) -> Int { x * 2 }
+let private_impl = func (.x Int) -> Int { helper(x) + 1 }
+

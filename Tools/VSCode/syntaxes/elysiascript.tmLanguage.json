@@ -1,0 +1,457 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "ElysiaScript",
+  "scopeName": "source.elysiascript",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#dslBlocks"
+    },
+    {
+      "include": "#quoteBlocks"
+    },
+    {
+      "include": "#annotations"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#paths"
+    },
+    {
+      "include": "#escapedIdentifiers"
+    },
+    {
+      "include": "#envVars"
+    },
+    {
+      "include": "#reservedVariables"
+    },
+    {
+      "include": "#decorators"
+    },
+    {
+      "include": "#qualifiedNames"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#qualifiers"
+    },
+    {
+      "include": "#builtins"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#fields"
+    },
+    {
+      "include": "#operators"
+    },
+    {
+      "include": "#types"
+    },
+    {
+      "include": "#variables"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.elysiascript",
+          "begin": "/\\*",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.begin.elysiascript"
+            }
+          },
+          "end": "\\*/",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.end.elysiascript"
+            }
+          }
+        },
+        {
+          "name": "comment.line.double-slash.elysiascript",
+          "match": "(//).*$",
+          "captures": {
+            "1": {
+              "name": "punctuation.definition.comment.elysiascript"
+            }
+          }
+        }
+      ]
+    },
+    "dslBlocks": {
+      "patterns": [
+        {
+          "name": "meta.dsl-block.quote.elysiascript",
+          "begin": "(#)(quote)(\\s*)(\\{:",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.dsl.elysiascript"
+            },
+            "2": {
+              "name": "entity.name.function.dsl.elysiascript"
+            },
+            "4": {
+              "name": "punctuation.section.dsl.begin.elysiascript"
+            }
+          },
+          "end": ":\\}",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.dsl.end.elysiascript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        },
+        {
+          "name": "meta.dsl-block.elysiascript",
+          "begin": "(#)([A-Za-z_][A-Za-z0-9_.]*)(\\s*)(\\{:",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.dsl.elysiascript"
+            },
+            "2": {
+              "name": "entity.name.function.dsl.elysiascript"
+            },
+            "4": {
+              "name": "punctuation.section.dsl.begin.elysiascript"
+            }
+          },
+          "end": ":\\}",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.dsl.end.elysiascript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#annotations"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#paths"
+            },
+            {
+              "include": "#envVars"
+            },
+            {
+              "include": "#reservedVariables"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#operators"
+            },
+            {
+              "include": "#variables"
+            }
+          ]
+        },
+        {
+          "name": "entity.name.function.dsl.elysiascript",
+          "match": "#[A-Za-z_][A-Za-z0-9_.]*"
+        }
+      ]
+    },
+    "quoteBlocks": {
+      "patterns": [
+        {
+          "name": "meta.quote-block.elysiascript",
+          "begin": "\\b(quote)(\\s*)(\\{)",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.operator.quote.elysiascript"
+            },
+            "3": {
+              "name": "punctuation.section.block.begin.elysiascript"
+            }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.block.end.elysiascript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    "annotations": {
+      "patterns": [
+        {
+          "name": "meta.annotation.elysiascript",
+          "begin": "\\b([A-Z][A-Za-z0-9_]*)(\\[\\[)",
+          "beginCaptures": {
+            "1": {
+              "name": "entity.name.type.annotation.elysiascript"
+            },
+            "2": {
+              "name": "punctuation.section.annotation.begin.elysiascript"
+            }
+          },
+          "end": "\\]\\]",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.annotation.end.elysiascript"
+            }
+          },
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.elysiascript",
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.elysiascript"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.elysiascript"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.elysiascript",
+              "match": "\\\\."
+            },
+            {
+              "name": "source.elysiascript.embedded.expression",
+              "begin": "\\{",
+              "end": "\\}",
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "paths": {
+      "patterns": [
+        {
+          "name": "string.other.path.elysiascript",
+          "begin": "'",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.elysiascript"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.elysiascript"
+            }
+          },
+          "patterns": [
+            {
+              "name": "constant.character.escape.elysiascript",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "escapedIdentifiers": {
+      "patterns": [
+        {
+          "name": "variable.other.identifier.escaped.elysiascript",
+          "match": "`[^`]*`"
+        }
+      ]
+    },
+    "envVars": {
+      "patterns": [
+        {
+          "name": "variable.other.environment.elysiascript",
+          "match": "\\$[A-Z_][A-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "reservedVariables": {
+      "patterns": [
+        {
+          "name": "variable.language.closure-arguments.elysiascript",
+          "match": "\\$[0-9]+\\b|\\$(?=\\()|\\$(?![A-Za-z0-9_])"
+        },
+        {
+          "name": "variable.language.reserved.elysiascript",
+          "match": "\\$[a-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "name": "entity.name.function.decorator.elysiascript",
+          "match": "@[A-Za-z_][A-Za-z0-9_.]*"
+        }
+      ]
+    },
+    "qualifiedNames": {
+      "patterns": [
+        {
+          "name": "meta.qualified-name.elysiascript",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+\\b",
+          "captures": {
+            "0": {
+              "name": "entity.name.namespace.elysiascript"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.elysiascript",
+          "match": "\\b(if|else|guard|match|case|return|throw|try|catch|await|and|or|not)\\b"
+        },
+        {
+          "name": "keyword.declaration.elysiascript",
+          "match": "\\b(let|static|intrinsic|use|func|struct|enum|trait|extend|associated|module|import|export|macro|where|forall)\\b"
+        }
+      ]
+    },
+    "qualifiers": {
+      "patterns": [
+        {
+          "name": "storage.modifier.elysiascript",
+          "match": "\\b(mut|ref|owned|shared|weak|async|some|any|inout)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.type.elysiascript",
+          "match": "\\b(Int|Float|String|Bool|Char|Path|Nil|Type|IOError|ProcessResult|DeclNode|ExprNode|StmtNode|TypeNode|PatternNode|ASTNode|TokenStream)\\b"
+        },
+        {
+          "name": "constant.language.elysiascript",
+          "match": "\\b(true|false|nil|empty)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.float.elysiascript",
+          "match": "\\b(?:[0-9]+\\.[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?\\b|\\b[0-9]+[eE][+-]?[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.hexadecimal.elysiascript",
+          "match": "\\b0[xX][0-9A-Fa-f]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.binary.elysiascript",
+          "match": "\\b0[bB][01]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.elysiascript",
+          "match": "\\b[0-9]+\\b"
+        }
+      ]
+    },
+    "fields": {
+      "patterns": [
+        {
+          "name": "variable.other.member.elysiascript",
+          "match": "\\.[A-Za-z_][A-Za-z0-9_]*\\b|\\.[0-9]+\\b"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.arrow.elysiascript",
+          "match": "(->|=>)"
+        },
+        {
+          "name": "keyword.operator.pipe.elysiascript",
+          "match": "\\|>"
+        },
+        {
+          "name": "keyword.operator.range.elysiascript",
+          "match": "(\\.\\.\\.|\\.\\.)"
+        },
+        {
+          "name": "keyword.operator.optional.elysiascript",
+          "match": "(\\?\\?|\\?\\.)"
+        },
+        {
+          "name": "punctuation.separator.comma.elysiascript",
+          "match": ","
+        },
+        {
+          "name": "keyword.operator.assignment.elysiascript",
+          "match": "(\\+=|-=|\\*=|/=|%=|=)"
+        },
+        {
+          "name": "keyword.operator.comparison.elysiascript",
+          "match": "(==|!=|<=|>=|<|>)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.elysiascript",
+          "match": "(\\+|-(?!>)|/|%|\\*)"
+        },
+        {
+          "name": "keyword.operator.elysiascript",
+          "match": "(\\?|!|\\||&|~|_)"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "entity.name.type.elysiascript",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "variables": {
+      "patterns": [
+        {
+          "name": "variable.other.readwrite.elysiascript",
+          "match": "\\b[a-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    }
+  }
+}

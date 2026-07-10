@@ -1,0 +1,18 @@
+// 06_metaprogramming.ely
+// Static macro declarations, decorators, parser DSLs, quote/splice.
+
+static let logged = decorator()
+
+@logged
+let multiply = func (.x Int, .y Int) -> Int { x * y }
+
+macro twice = parseDsl(.context "expression", .capture "all", .emit "quote \{ (@\{tokens\} + @\{tokens\}) \}")
+
+macro makeTemp = parseDsl(.context "declaration", .capture "all", .emit "quote \{ let generated = @\{tokens\} \}")
+
+#makeTemp {: 21 :}
+
+let doubled = #twice {: multiply(6, 7) :}
+let temp = 1
+let result = temp + doubled
+

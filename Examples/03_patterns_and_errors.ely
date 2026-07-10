@@ -1,0 +1,51 @@
+// 03_patterns_and_errors.ely
+// Pattern matching, optionals/unions/throwables, try/catch, guard.
+
+let describe = {
+    case Int i -> "integer: {i}"
+    case String s -> "string: {s}"
+    case _ -> "unknown"
+}
+
+let classify = func (.v Int | String) -> String {
+    match v {
+        case Int i -> "int({i})"
+        case String s -> "str({s})"
+    }
+}
+
+let unwrap_or = func (.x Int?, .fallback Int) -> Int {
+    match x {
+        case Int v -> v
+        case Nil n -> fallback
+    }
+}
+
+let fail_divide = func () -> Int?String {
+    throw "division by zero"
+}
+
+let safe_divide = func () -> Int {
+    fail_divide() catch { 0 }
+}
+
+let propagate_error = func () -> Int?String {
+    let q = try fail_divide()
+    q
+}
+
+let find_age = func (.id Int) -> Int? {
+    let age : Int? = 20
+    age
+}
+
+let user_age_plus_one = func (.id Int) -> Int {
+    guard let age = find_age(id) else { return -1 }
+    age + 1
+}
+
+let label = classify(21)
+let fallback = unwrap_or(nil, 10)
+let missing_ratio = safe_divide()
+let age = user_age_plus_one(1)
+

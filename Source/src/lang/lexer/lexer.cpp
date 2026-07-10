@@ -926,8 +926,8 @@ Token Lexer::next()
             }
         }
 
-        // If we saw a newline and the previous token triggers ASI, emit ';'
-        // But suppress before continuation keywords: else, catch
+        // If we saw a newline and the previous token triggers ASI, emit ';'.
+        // Suppress before tokens that continue the left-hand expression.
         if (saw_newline && _prev_triggers_semi)
         {
             auto next_is_kw = [&](std::string_view kw) -> bool
@@ -952,7 +952,63 @@ Token Lexer::next()
                 }
                 return true;
             };
-            bool suppress = next_is_kw("else") || next_is_kw("catch");
+            auto next_token_has = [&](TokenKindAnnotation annotation) -> bool
+            {
+                if (at_end())
+                {
+                    return false;
+                }
+                auto is_operator_start = [](char ch) noexcept
+                {
+                    switch (ch)
+                    {
+                        case '+':
+                        case '-':
+                        case '*':
+                        case '/':
+                        case '%':
+                        case '=':
+                        case '!':
+                        case '<':
+                        case '>':
+                        case '&':
+                        case '|':
+                        case '?':
+                        case '.':
+                        case '~':
+                            return true;
+                        default:
+                            return false;
+                    }
+                };
+                uint32_t saved_pos = _pos;
+                Token token = make(TokenKind::Eof, _pos);
+                char c = current();
+                if (c == '*' && lookahead() == '(')
+                {
+                    return false;
+                }
+                if (c == '$')
+                {
+                    token = read_dollar();
+                }
+                else if (is_ident_start(c) || c == '`')
+                {
+                    token = read_ident_or_keyword();
+                }
+                else if (is_operator_start(c))
+                {
+                    token = read_operator();
+                }
+                else
+                {
+                    return false;
+                }
+                _pos = saved_pos;
+                return token_kind_has(token.kind, annotation);
+            };
+            bool suppress = next_is_kw("else") || next_is_kw("catch") ||
+                            next_token_has(TKA_Binary);
             _prev_triggers_semi = false;
             if (!suppress)
             {

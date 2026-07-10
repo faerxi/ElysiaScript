@@ -119,22 +119,24 @@ namespace elysc
 static void define_native_function_entity(Environment& env, std::string name,
                                           std::move_only_function<Value(std::vector<Value>)> fn)
 {
+    std::string binding_name = name;
     ClosureVal cv;
-    cv.name = name;
+    cv.name = std::move(name);
     cv.native = [fn = std::move(fn)](std::vector<Value> args) mutable
     { return std::make_unique<NativeCallResult>(NativeCallResult::value(fn(std::move(args)))); };
-    env.define_value_entity(name, Value::from_closure(std::move(cv)));
+    env.define_value_entity(binding_name, Value::from_closure(std::move(cv)));
 }
 
 [[maybe_unused]] static void define_native_result_function_entity(
     Environment& env, std::string name,
     std::move_only_function<NativeCallResult(std::vector<Value>)> fn)
 {
+    std::string binding_name = name;
     ClosureVal cv;
     cv.name = name;
     cv.native = [fn = std::move(fn)](std::vector<Value> args) mutable
     { return std::make_unique<NativeCallResult>(fn(std::move(args))); };
-    env.define_value_entity(name, Value::from_closure(std::move(cv)));
+    env.define_value_entity(binding_name, Value::from_closure(std::move(cv)));
 }
 
 // Helper: call a closure value (native or interpreted)
@@ -167,7 +169,6 @@ void register_builtins(Environment& env, Evaluator& ev)
                                           }
                                           std::cout << args[i].to_display();
                                       }
-                                      std::cout << '\n';
                                       return Value::nil();
                                   });
 
@@ -196,38 +197,36 @@ void register_builtins(Environment& env, Evaluator& ev)
                                       return Value::from_string(args[0].to_display());
                                   });
 
-    define_native_function_entity(
-        env, "toInt",
-        [](std::vector<Value> args) -> Value
-        {
-            if (args.empty())
-            {
-                return Value::nil();
-            }
-            if (args[0].kind() == ValueKind::Int)
-            {
-                return args[0];
-            }
-            if (args[0].kind() == ValueKind::Float)
-            {
-                return Value::from_int(static_cast<int64_t>(args[0].as_float()));
-            }
-            if (args[0].kind() == ValueKind::String)
-            {
-                try
-                {
-                    return Value::from_int(std::stoll(args[0].as_string()));
-                }
-                catch (...)
-                {
-                    return Value::nil();
-                }
-            }
-            return Value::nil();
-        });
+    define_native_function_entity(env, "toInt",
+                                  [](std::vector<Value> args) -> Value
+                                  {
+                                      if (args.empty())
+                                      {
+                                          return Value::nil();
+                                      }
+                                      if (args[0].kind() == ValueKind::Int)
+                                      {
+                                          return args[0];
+                                      }
+                                      if (args[0].kind() == ValueKind::Float)
+                                      {
+                                          return Value::from_int(static_cast<int64_t>(args[0].as_float()));
+                                      }
+                                      if (args[0].kind() == ValueKind::String)
+                                      {
+                                          try
+                                          {
+                                              return Value::from_int(std::stoll(args[0].as_string()));
+                                          }
+                                          catch (...)
+                                          {
+                                              return Value::nil();
+                                          }
+                                      }
+                                      return Value::nil();
+                                  });
 
-    define_native_function_entity(
-        env, "toFloat",
+    define_native_function_entity(env, "toFloat",
         [](std::vector<Value> args) -> Value
         {
             if (args.empty())
@@ -537,6 +536,29 @@ void register_builtins(Environment& env, Evaluator& ev)
                                             ordering < 0;
                                  });
             }
+            return Value::from_list(std::move(elems));
+        });
+
+    define_native_function_entity(
+        env, "sortBy",
+        [&ev](std::vector<Value> args) -> Value
+        {
+            if (args.size() < 2 || args[0].kind() != ValueKind::List ||
+                args[1].kind() != ValueKind::Closure)
+            {
+                return Value::nil();
+            }
+            auto elems = args[0].as_list();
+            std::stable_sort(elems.begin(), elems.end(),
+                             [&](const Value& lhs, const Value& rhs)
+                             {
+                                 Value key_fn = args[1];
+                                 Value lhs_key = call_fn(ev, key_fn, {lhs});
+                                 Value rhs_key = call_fn(ev, key_fn, {rhs});
+                                 auto ordering = lhs_key <=> rhs_key;
+                                 return ordering != std::partial_ordering::unordered &&
+                                        ordering < 0;
+                             });
             return Value::from_list(std::move(elems));
         });
 

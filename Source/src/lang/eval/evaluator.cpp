@@ -103,8 +103,9 @@ void register_standard_modules(ModuleRegistry& registry, Environment& global)
                               "cd", "run", "processResult", "ioError", "failIO", "env", "envOr"});
     register_standard_module(registry, global, "OS.Shell", {"run", "grep"});
     register_standard_module(registry, global, "Collections.Query",
-                             {"filter", "map", "flatMap", "reduce", "sort", "groupBy", "zip",
-                              "take", "drop", "collect", "count", "first", "last", "forEach"});
+                             {"filter", "map", "flatMap", "reduce", "sort", "sortBy",
+                              "groupBy", "zip", "take", "drop", "collect", "count", "first",
+                              "last", "forEach"});
 }
 
 std::optional<RuntimeError> validate_module_declaration_layout(const Node* node, bool top_level,

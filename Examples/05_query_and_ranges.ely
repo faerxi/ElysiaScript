@@ -1,0 +1,37 @@
+// 05_query_and_ranges.ely
+// Query pipeline, ranges, and #query DSL.
+
+let xs : *Int = (1, 2, 3, 4, 5, 6)
+
+let pipeline_result =
+    xs
+    |> filter { $0 % 2 = 0 }
+    |> map { $0 * $0 }
+    |> take 3
+    |> collect
+
+let range_result =
+    1..
+    |> filter { $0 % 2 = 0 }
+    |> map { $0 * $0 }
+    |> take 5
+    |> collect
+
+let users = (
+    (.id 1, .name "Amy", .age 19, .deptId 10),
+    (.id 2, .name "Bob", .age 17, .deptId 20),
+    (.id 3, .name "Cora", .age 26, .deptId 10),
+    (.id 4, .name "Dio", .age 33, .deptId 30))
+
+let departments = (
+    (.id 10, .name "R&D"),
+    (.id 20, .name "Design"),
+    (.id 30, .name "Ops"))
+
+let adult_names = #query {:
+    from u in users
+    where u.age > 18
+    select u.name
+    order by u.name
+:}
+

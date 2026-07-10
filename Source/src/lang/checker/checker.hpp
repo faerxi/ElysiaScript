@@ -82,7 +82,7 @@ class TypeChecker
     [[nodiscard]] std::shared_ptr<TypeEnv> checked_env() const { return _checked_env; }
 
   private:
-    // ── Generic struct instantiation / type aliases (LANGUAGE_TYPE.md §9) ────
+    // ── Generic struct instantiation / type aliases (Docs/LANGUAGE_TYPE.md §9) ────
     /// A registered generic struct definition: `let Pair = struct <forall T, forall U> (...)`.
     struct GenericStructDef
     {
@@ -205,22 +205,22 @@ class TypeChecker
     /// True if concrete `from` satisfies a predicate type (Trait/Any/Some/&/~).
     [[nodiscard]] bool satisfies_predicate(const TypeInfo& from, const TypeInfo& pred) const;
 
-    // ── Concrete vs predicate position validation (LANGUAGE_TYPE.md §1/§12) ───
+    // ── Concrete vs predicate position validation (Docs/LANGUAGE_TYPE.md §1/§12) ───
     /// Validate a type-annotation AST sub-tree.  `storage` = true for storage
     /// positions (struct/tuple fields, dict K/V) where predicate types, bare
     /// `some`, trait combinators and `_` are forbidden.  `outermost` tracks the
-    /// outermost qualifier slot (LANGUAGE_TYPE.md §4.4: `async` must be outermost).
+    /// outermost qualifier slot (Docs/LANGUAGE_TYPE.md §4.4: `async` must be outermost).
     void check_type_positions(const ast::Node* node, bool storage, bool outermost = true,
                               bool allow_infer_hole = false);
 
-    // ── Generic struct instantiation / type aliases (LANGUAGE_TYPE.md §9) ────
+    // ── Generic struct instantiation / type aliases (Docs/LANGUAGE_TYPE.md §9) ────
     /// Instantiate a generic struct with concrete type args, yielding a named
     /// tuple of substituted field types.  Returns nullopt on arity mismatch.
     [[nodiscard]] std::optional<TypeInfo>
     instantiate_generic_struct(const GenericStructDef& def, const std::vector<TypeInfo>& args,
                                const TypeEnv& env) const;
 
-    // ── where-clause constraint solving (LANGUAGE_TYPE.md §8.4) ─────────────
+    // ── where-clause constraint solving (Docs/LANGUAGE_TYPE.md §8.4) ─────────────
     struct TraitAtom
     {
         std::string trait;
@@ -299,18 +299,18 @@ class TypeChecker
     uint64_t _typevar_counter{0};
     std::set<std::string> _declared_traits;
     std::set<std::string> _user_declared_traits;
-    /// Named trait combinations: `trait Name = TraitExpr` (LANGUAGE_TYPE.md §6.4).
+    /// Named trait combinations: `trait Name = TraitExpr` (Docs/LANGUAGE_TYPE.md §6.4).
     std::unordered_map<std::string, TypeInfo> _trait_aliases;
     std::unordered_map<std::string, std::vector<TraitAtom>> _typevar_constraints;
     /// Combined predicate constraints (`<any (A & B) T>`, `<any Alias T>`) that
     /// cannot be reduced to a single trait name — enforced at call sites via
-    /// satisfies_predicate (LANGUAGE_TYPE.md §6.4 / §8.1).
+    /// satisfies_predicate (Docs/LANGUAGE_TYPE.md §6.4 / §8.1).
     std::unordered_map<std::string, std::vector<TypeInfo>> _typevar_predicates;
     std::vector<TypeVarRelation> _typevar_relations;
     std::vector<WhereDisjunction> _typevar_disjunctions;
     std::unordered_map<std::string, std::vector<GenericStructDef>> _generic_structs;
     std::unordered_map<std::string, std::vector<std::pair<std::string, TypeInfo>>> _enum_case_payload_types;
-    /// Trait conformance (LANGUAGE.md §10.4): required method names per trait,
+    /// Trait conformance (Docs/LANGUAGE.md §10.4): required method names per trait,
     /// provided method names per type (from `extend`), and the resulting
     /// type→implemented-traits registry consulted by `type_implements_trait`.
     std::unordered_map<std::string, std::set<std::string>> _trait_methods;
