@@ -66,7 +66,6 @@ set(ELYSC_LIB_SOURCES
     Source/src/driver/runner.cpp
     Source/src/driver/repl.cpp
     # util
-    Source/src/util/annot.hpp
     Source/src/util/overload.hpp
 )
 
