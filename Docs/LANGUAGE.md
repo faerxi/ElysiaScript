@@ -1,7 +1,7 @@
 # Language Specification
 
 > **Status:** Design complete — v0.1 draft
-> **Note:** This document is the authoritative reference for the language design. Standard library details, formal grammar, and compiler internals are out of scope here.
+> **Note:** This document is the authoritative reference for the language design. Standard library details and compiler internals are out of scope here. For parser-level grammar, see [GRAMMAR.md](GRAMMAR.md).
 
 ---
 

@@ -2,8 +2,8 @@
 
 > **Document scope:** This document is the authoritative reference for the ElysiaScript type
 > system. It covers the type language, qualifiers, operators, concrete vs predicate types,
-> generics, and type instantiation. For syntax, see `grammar.md`; for the standard library
-> collection trait hierarchy, see `spec.md §17`.
+> generics, and type instantiation. For parser-level syntax, see [GRAMMAR.md](GRAMMAR.md);
+> for the standard library collection trait hierarchy, see [LANGUAGE.md](LANGUAGE.md#17-query-system).
 
 ---
 
