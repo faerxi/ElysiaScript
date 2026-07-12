@@ -254,14 +254,7 @@ struct StringLit
     std::vector<StringSegment> segments;
     [[nodiscard]] bool has_interp() const noexcept
     {
-        for (const auto& s : segments)
-        {
-            if (s.is_interp)
-            {
-                return true;
-            }
-        }
-        return false;
+        return std::ranges::any_of(segments, [](StringSegment const& s) { return s.is_interp; });
     }
 };
 

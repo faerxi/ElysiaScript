@@ -5,6 +5,7 @@
 #include <cassert>
 #include <charconv>
 #include <meta>
+#include <ranges>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -13,7 +14,7 @@ namespace elysc
 {
 
 // ── Keyword table ─────────────────────────────────────────────────────────────
-static const std::unordered_map<std::string_view, TokenKind> kKeywords{
+static const std::unordered_map<std::string_view, TokenKind> KeywordTable{
     {"let", TokenKind::Let},
     {"func", TokenKind::Func},
     {"struct", TokenKind::Struct},
@@ -135,15 +136,15 @@ consteval auto make_token_name_table()
 #pragma GCC diagnostic pop
 #endif
 
-constexpr auto kTokenFlags = make_token_flag_table();
-constexpr auto kTokenNames = make_token_name_table();
+constexpr auto TokenFlagTable = make_token_flag_table();
+constexpr auto TokenNameTable = make_token_name_table();
 
 } // namespace
 
 std::uint16_t token_kind_flags(TokenKind k) noexcept
 {
-    auto index = std::to_underlying(k);
-    return index < kTokenFlags.size() ? kTokenFlags[index] : 0;
+    auto const index = std::to_underlying(k);
+    return index < TokenFlagTable.size() ? TokenFlagTable[index] : 0;
 }
 
 bool token_kind_has(TokenKind k, TokenKindAnnotation annotation) noexcept
@@ -159,11 +160,11 @@ bool token_kind_has(TokenKind k, TokenKindAnnotation annotation) noexcept
 std::string_view token_kind_name(TokenKind k) noexcept
 {
     auto index = std::to_underlying(k);
-    if (index >= kTokenNames.size())
+    if (index >= TokenNameTable.size())
     {
         return "<unknown>";
     }
-    auto const& name = kTokenNames[index];
+    auto const& name = TokenNameTable[index];
     return std::string_view{name.text.data(), name.size};
 }
 
@@ -178,8 +179,8 @@ std::string_view Lexer::source_text(SourceSpan span) const noexcept
     {
         return {};
     }
-    const uint32_t available = static_cast<uint32_t>(_src.size()) - span.offset;
-    const uint32_t length = std::min<uint32_t>(span.length, available);
+    const size_t available = static_cast<size_t>(_src.size()) - span.offset;
+    const size_t length = std::min<size_t>(span.length, available);
     return _src.substr(span.offset, length);
 }
 
@@ -194,57 +195,75 @@ char Lexer::current() const noexcept
     return at_end() ? '\0' : _src[_pos];
 }
 
-char Lexer::lookahead(uint32_t n) const noexcept
+unsigned char Lexer::current_byte() const noexcept
 {
-    uint32_t idx = _pos + n;
-    return idx < static_cast<uint32_t>(_src.size()) ? _src[idx] : '\0';
+    return static_cast<unsigned char>(current());
 }
 
-char Lexer::advance() noexcept
+char Lexer::lookahead(size_t n) const noexcept
+{
+    size_t idx = _pos + n;
+    return idx < static_cast<size_t>(_src.size()) ? _src[idx] : '\0';
+}
+
+bool Lexer::match(std::string_view target) const noexcept
+{
+    return std::ranges::all_of(
+        target | std::views::enumerate,
+        [this](auto const& pair)
+        {
+            auto const [idx, c] = pair;
+            return this->lookahead(idx) == c;
+        });
+}
+
+char Lexer::advance(size_t n) noexcept
 {
     if (at_end())
     {
         return '\0';
     }
-    return _src[_pos++];
+    auto const c = current();
+    _pos += n;
+    return c;
 }
 
 bool Lexer::at_end() const noexcept
 {
-    return _pos >= static_cast<uint32_t>(_src.size());
+    return _pos >= static_cast<size_t>(_src.size());
 }
 
-Token Lexer::make(TokenKind k, uint32_t start) const noexcept
+Token Lexer::make(TokenKind k, size_t start) const noexcept
 {
-    uint16_t len = static_cast<uint16_t>(std::min<uint32_t>(_pos - start, 0xFFFFu));
+    uint16_t len = static_cast<uint16_t>(std::min<size_t>(_pos - start, 0xFFFFu));
     Token t;
     t.kind = k;
     t.span = _sm.make_span(start, len);
     return t;
 }
 
-Token Lexer::make_str(TokenKind k, uint32_t start, std::string val) const noexcept
+Token Lexer::make_str(TokenKind k, size_t start, std::string val) const noexcept
 {
     Token t = make(k, start);
     t.string_val = std::move(val);
     return t;
 }
 
-Token Lexer::make_int(uint32_t start, int64_t v) const noexcept
+Token Lexer::make_int(size_t start, int64_t v) const noexcept
 {
     Token t = make(TokenKind::Integral, start);
     t.int_val = v;
     return t;
 }
 
-Token Lexer::make_float(uint32_t start, double v) const noexcept
+Token Lexer::make_float(size_t start, double v) const noexcept
 {
     Token t = make(TokenKind::Decimal, start);
     t.float_val = v;
     return t;
 }
 
-Token Lexer::error_tok(uint32_t start, std::string msg)
+Token Lexer::error_tok(size_t start, std::string msg)
 {
     _diag.error(_sm.make_span(start, static_cast<uint16_t>(_pos - start)), msg);
     return make_str(TokenKind::Error, start, std::move(msg));
@@ -255,39 +274,36 @@ void Lexer::skip_whitespace_and_comments()
 {
     while (!at_end())
     {
-        char c = current();
         // Newline — possibly auto-insert semicolon
-        if (c == '\n')
+        if (match('\n'))
         {
             advance();
             // ASI handled in next() — skip newline in skip helper
             continue;
         }
-        if (c == '\r' || c == '\t' || c == ' ')
+        if (match_any('\r', '\t', ' '))
         {
             advance();
             continue;
         }
         // Line comment
-        if (c == '/' && lookahead() == '/')
+        if (match("//"))
         {
-            while (!at_end() && current() != '\n')
+            while (!at_end() && !match('\n'))
             {
                 advance();
             }
             continue;
         }
         // Block comment (non-nested)
-        if (c == '/' && lookahead() == '*')
+        if (match("/*"))
         {
-            advance();
-            advance(); // consume /*
+            advance(2); // consume /*
             while (!at_end())
             {
-                if (current() == '*' && lookahead() == '/')
+                if (match("*/"))
                 {
-                    advance();
-                    advance();
+                    advance(2);
                     break;
                 }
                 advance();
@@ -301,41 +317,36 @@ void Lexer::skip_whitespace_and_comments()
 // ── Number literals ───────────────────────────────────────────────────────────
 Token Lexer::read_number()
 {
-    uint32_t start = _pos;
-    char first = current();
+    size_t start = _pos;
 
     // Hex: 0x / 0X
-    if (first == '0' && (lookahead() == 'x' || lookahead() == 'X'))
+    if (match_any("0x", "0X"))
     {
-        advance();
-        advance(); // 0x
-        if (!std::isxdigit(static_cast<unsigned char>(current())))
+        advance(2);
+        if (!match(isxdigit))
         {
             return error_tok(start, "expected hex digits after '0x'");
         }
         int64_t value = 0;
-        while (!at_end() && std::isxdigit(static_cast<unsigned char>(current())))
+        while (!at_end() && match(isxdigit))
         {
             char ch = advance();
-            int digit = std::isdigit(static_cast<unsigned char>(ch))
-                            ? ch - '0'
-                            : (std::tolower(static_cast<unsigned char>(ch)) - 'a' + 10);
+            int digit = std::isdigit(ch) ? ch - '0' : std::tolower(ch) - 'a' + 10;
             value = value * 16 + digit;
         }
         return make_int(start, value);
     }
 
     // Binary: 0b / 0B
-    if (first == '0' && (lookahead() == 'b' || lookahead() == 'B'))
+    if (match_any("0b", "0B"))
     {
-        advance();
-        advance(); // 0b
-        if (current() != '0' && current() != '1')
+        advance(2);
+        if (!match(isbdigit))
         {
             return error_tok(start, "expected binary digits after '0b'");
         }
         int64_t value = 0;
-        while (!at_end() && (current() == '0' || current() == '1'))
+        while (!at_end() && match(isbdigit))
         {
             value = value * 2 + (advance() - '0');
         }
@@ -343,36 +354,36 @@ Token Lexer::read_number()
     }
 
     // Decimal integer or float
-    while (!at_end() && std::isdigit(static_cast<unsigned char>(current())))
+    while (!at_end() && match(isdigit))
     {
         advance();
     }
 
     bool is_float = false;
     // Check for fractional part: '.' followed by a digit (not '..' range)
-    if (current() == '.' && std::isdigit(static_cast<unsigned char>(lookahead())))
+    if (current() == '.' && match(isdigit) )
     {
         is_float = true;
         advance(); // consume '.'
-        while (!at_end() && std::isdigit(static_cast<unsigned char>(current())))
+        while (!at_end() && match(isdigit))
         {
             advance();
         }
     }
     // Exponent
-    if (current() == 'e' || current() == 'E')
+    if (match_any('e', 'E'))
     {
         is_float = true;
         advance();
-        if (current() == '+' || current() == '-')
+        if (match_any('+', '-'))
         {
             advance();
         }
-        if (!std::isdigit(static_cast<unsigned char>(current())))
+        if (!match(isdigit))
         {
             return error_tok(start, "expected digits in exponent");
         }
-        while (!at_end() && std::isdigit(static_cast<unsigned char>(current())))
+        while (!at_end() && match(isdigit))
         {
             advance();
         }
@@ -383,16 +394,16 @@ Token Lexer::read_number()
     {
         double v = 0.0;
         // std::from_chars for float requires C++17; safe on GCC
-        auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
-        if (ec != std::errc{})
+        if (auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+            ec != std::errc{})
         {
             return error_tok(start, "malformed float literal");
         }
         return make_float(start, v);
     }
     int64_t v = 0;
-    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
-    if (ec != std::errc{})
+    if (auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
+        ec != std::errc{})
     {
         return error_tok(start, "integer literal overflow");
     }
@@ -488,8 +499,7 @@ std::vector<StringSegment> Lexer::parse_segments(std::string_view raw)
             // Handle escape sequences
             if (raw[i] == '\\' && i + 1 < raw.size())
             {
-                char esc = raw[++i];
-                switch (esc)
+                switch (char esc = raw[++i])
                 {
                     case 'n':
                         plain += '\n';
@@ -534,27 +544,26 @@ std::vector<StringSegment> Lexer::parse_segments(std::string_view raw)
 // ── String literal ────────────────────────────────────────────────────────────
 Token Lexer::read_string()
 {
-    uint32_t start = _pos;
+    size_t start = _pos;
     advance(); // consume opening '"'
 
     std::string raw;
     bool has_interp = false;
-    while (!at_end() && current() != '"')
+    while (!at_end() && !match('"'))
     {
-        if (current() == '\n')
+        if (match('\n'))
         {
             return error_tok(start, "unterminated string literal");
         }
-        if (current() == '{')
+        if (match('{'))
         {
             has_interp = true;
         }
         // Escape handling done in parse_segments; here we capture raw text
-        if (current() == '\\' && lookahead() == '"')
+        if (match("\\\""))
         {
             raw += '"';
-            advance();
-            advance();
+            advance(2);
             continue;
         }
         raw += advance();
@@ -578,8 +587,7 @@ Token Lexer::read_string()
         {
             if (raw[i] == '\\' && i + 1 < raw.size())
             {
-                char esc = raw[++i];
-                switch (esc)
+                switch (char esc = raw[++i])
                 {
                     case 'n':
                         unescaped += '\n';
@@ -607,7 +615,7 @@ Token Lexer::read_string()
             }
         }
         t.string_val = std::move(unescaped);
-        t.segments.push_back({t.string_val, {}, {}, false});
+        t.segments.emplace_back(t.string_val, "", "", false);
     }
     return t;
 }
@@ -615,7 +623,7 @@ Token Lexer::read_string()
 // ── Path literal ──────────────────────────────────────────────────────────────
 Token Lexer::read_path()
 {
-    uint32_t start = _pos;
+    size_t start = _pos;
     advance(); // consume opening '\''
 
     std::string raw;
@@ -647,10 +655,10 @@ static bool is_ident_cont(char c) noexcept
 
 Token Lexer::read_ident_or_keyword()
 {
-    uint32_t start = _pos;
+    size_t start = _pos;
 
     // Backtick-escaped identifier: `keyword`
-    if (current() == '`')
+    if (match('`'))
     {
         advance();
         std::string name;
@@ -668,7 +676,7 @@ Token Lexer::read_ident_or_keyword()
         return token;
     }
 
-    while (!at_end() && is_ident_cont(current()))
+    while (!at_end() && match(is_ident_cont))
     {
         advance();
     }
@@ -680,7 +688,7 @@ Token Lexer::read_ident_or_keyword()
         return make(TokenKind::Underscore, start);
     }
 
-    if (auto it = kKeywords.find(text); it != kKeywords.end())
+    if (auto it = KeywordTable.find(text); it != KeywordTable.end())
     {
         return make(it->second, start);
     }
@@ -690,23 +698,21 @@ Token Lexer::read_ident_or_keyword()
 // ── $ family ─────────────────────────────────────────────────────────────────
 Token Lexer::read_dollar()
 {
-    uint32_t start = _pos;
+    size_t start = _pos;
     advance(); // consume '$'
 
-    char c = current();
-
     // $( — dynamic closure arg start
-    if (c == '(')
+    if (match('('))
     {
         advance();
         return make(TokenKind::ClosureArgExpr, start);
     }
 
     // $0-$9 — positional closure arg
-    if (std::isdigit(static_cast<unsigned char>(c)))
+    if (match(isdigit))
     {
         int64_t idx = 0;
-        while (!at_end() && std::isdigit(static_cast<unsigned char>(current())))
+        while (!at_end() && match(isdigit))
         {
             idx = idx * 10 + (advance() - '0');
         }
@@ -716,10 +722,10 @@ Token Lexer::read_dollar()
     }
 
     // $NAME — environment variable ($[letter...])
-    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_')
+    if (match_any(isalpha, '_'))
     {
         std::string name;
-        while (!at_end() && is_ident_cont(current()))
+        while (!at_end() && match(is_ident_cont))
         {
             name += advance();
         }
@@ -733,15 +739,14 @@ Token Lexer::read_dollar()
 // ── Operator / punctuation ────────────────────────────────────────────────────
 Token Lexer::read_operator()
 {
-    uint32_t start = _pos;
-    char c = advance();
+    size_t start = _pos;
 
-    switch (c)
+    switch (char c = advance())
     {
         case '+':
             return make(TokenKind::Plus, start);
         case '-':
-            if (current() == '>')
+            if (match('>'))
             {
                 advance();
                 return make(TokenKind::Arrow, start);
@@ -756,21 +761,21 @@ Token Lexer::read_operator()
         case '=':
             return make(TokenKind::Eq, start);
         case '!':
-            if (current() == '=')
+            if (match('='))
             {
                 advance();
                 return make(TokenKind::NEq, start);
             }
             return make(TokenKind::Bang, start);
         case '<':
-            if (current() == '=')
+            if (match('='))
             {
                 advance();
                 return make(TokenKind::LEq, start);
             }
             return make(TokenKind::Lt, start);
         case '>':
-            if (current() == '=')
+            if (match('='))
             {
                 advance();
                 return make(TokenKind::GEq, start);
@@ -779,7 +784,7 @@ Token Lexer::read_operator()
         case '&':
             return make(TokenKind::Amp, start);
         case '|':
-            if (current() == '>')
+            if (match('>'))
             {
                 advance();
                 return make(TokenKind::PipeArrow, start);
@@ -794,37 +799,36 @@ Token Lexer::read_operator()
         case '#':
             return make(TokenKind::Hash, start);
         case '?':
-            if (current() == '?')
+            if (match('?'))
             {
                 advance();
                 return make(TokenKind::NullCoal, start);
             }
-            if (current() == '.')
+            if (match('.'))
             {
                 advance();
                 return make(TokenKind::OptChain, start);
             }
             return make(TokenKind::Question, start);
         case '.':
-            if (current() == '.' && lookahead() == '.')
+            if (match(".."))
             {
-                advance();
-                advance();
+                advance(2);
                 return make(TokenKind::DotDotDot, start);
             }
-            if (current() == '.')
+            if (match('.'))
             {
                 advance();
                 return make(TokenKind::DotDot, start);
             }
             return make(TokenKind::Dot, start);
         case ':':
-            if (current() == ':')
+            if (match(':'))
             {
                 advance();
                 return make(TokenKind::PathSep, start);
             }
-            if (current() == '}')
+            if (match('}'))
             {
                 advance();
                 return make(TokenKind::DslClose, start);
@@ -883,7 +887,7 @@ Token Lexer::next()
     // Skip whitespace, handling ASI on newlines
     while (!at_end())
     {
-        uint32_t ws_start = _pos;
+        size_t ws_start = _pos;
         bool saw_newline = false;
 
         while (!at_end())
@@ -932,8 +936,8 @@ Token Lexer::next()
         {
             auto next_is_kw = [&](std::string_view kw) -> bool
             {
-                uint32_t n = static_cast<uint32_t>(kw.size());
-                if (_pos + n > static_cast<uint32_t>(_src.size()))
+                auto const n = static_cast<size_t>(kw.size());
+                if (_pos + n > static_cast<size_t>(_src.size()))
                 {
                     return false;
                 }
@@ -941,8 +945,8 @@ Token Lexer::next()
                 {
                     return false;
                 }
-                uint32_t after = _pos + n;
-                if (after < static_cast<uint32_t>(_src.size()))
+                size_t after = _pos + n;
+                if (after < static_cast<size_t>(_src.size()))
                 {
                     char ch = _src[after];
                     if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')
@@ -981,7 +985,7 @@ Token Lexer::next()
                             return false;
                     }
                 };
-                uint32_t saved_pos = _pos;
+                size_t saved_pos = _pos;
                 Token token = make(TokenKind::Eof, _pos);
                 char c = current();
                 if (c == '*' && lookahead() == '(')
