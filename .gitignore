@@ -62,6 +62,7 @@ compile_commands.json
 # Local IDE / automation state
 .github/
 .idea/
+.worktrees/
 
 # vcpkg
 vcpkg_installed/
