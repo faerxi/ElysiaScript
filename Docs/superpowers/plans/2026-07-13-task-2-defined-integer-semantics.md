@@ -17,62 +17,49 @@
 - Modify: `Source/src/lang/eval/evaluator.cpp:1-18,3887-4011`
 - Modify: `Source/tests/test_eval.cpp:18-55,993-1019`
 
-- [ ] **Step 1: Add a runtime-error test helper and failing boundary tests**
+- [ ] **Step 1: Add failing runtime arithmetic boundary tests**
 
-Add beside `eval_ok` in `Source/tests/test_eval.cpp`:
-
-```cpp
-static RuntimeError eval_runtime_error(std::string_view src)
-{
-    EvalHarness h{src};
-    auto result = h.run();
-    EXPECT_FALSE(result.has_value());
-    if (result)
-    {
-        return {};
-    }
-    auto* error = std::get_if<RuntimeError>(&result.error());
-    EXPECT_NE(error, nullptr);
-    return error ? *error : RuntimeError{};
-}
-```
-
-Add after the existing integer arithmetic tests:
+Reuse the existing `eval_runtime_error` string helper at lines 129–146. Add after the
+existing integer arithmetic tests:
 
 ```cpp
 TEST(Eval, IntAddOverflow)
 {
-    auto error = eval_runtime_error("9223372036854775807 + 1");
-    EXPECT_EQ(error.message, "integer overflow");
-    EXPECT_TRUE(error.span.is_valid());
+    EvalHarness harness{"9223372036854775807 + 1"};
+    auto result = harness.run();
+    ASSERT_FALSE(result.has_value());
+    auto* error = std::get_if<RuntimeError>(&result.error());
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->message, "integer overflow");
+    EXPECT_TRUE(error->span.is_valid());
 }
 
 TEST(Eval, IntSubUnderflow)
 {
-    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) - 1").message,
+    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) - 1"),
               "integer overflow");
 }
 
 TEST(Eval, IntMulOverflow)
 {
-    EXPECT_EQ(eval_runtime_error("3037000500 * 3037000500").message, "integer overflow");
+    EXPECT_EQ(eval_runtime_error("3037000500 * 3037000500"), "integer overflow");
 }
 
 TEST(Eval, IntDivMinByNegativeOne)
 {
-    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) / -1").message,
+    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) / -1"),
               "integer overflow");
 }
 
 TEST(Eval, IntModMinByNegativeOne)
 {
-    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) % -1").message,
+    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) % -1"),
               "integer overflow");
 }
 
 TEST(Eval, IntUnaryNegateMin)
 {
-    EXPECT_EQ(eval_runtime_error("-(-9223372036854775807 - 1)").message, "integer overflow");
+    EXPECT_EQ(eval_runtime_error("-(-9223372036854775807 - 1)"), "integer overflow");
 }
 ```
 
@@ -350,8 +337,7 @@ Run the filter from Step 2. Expected: every case passes and the 10,000-digit inp
 ```cpp
 TEST(Eval, BuiltinAbsMinOverflow)
 {
-    EXPECT_EQ(eval_runtime_error("abs(-9223372036854775807 - 1)").message,
-              "integer overflow");
+    EXPECT_EQ(eval_runtime_error("abs(-9223372036854775807 - 1)"), "integer overflow");
 }
 
 TEST(Eval, RangeInclusiveInt64MaxSingleton)
