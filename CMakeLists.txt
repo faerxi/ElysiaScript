@@ -5,13 +5,8 @@ set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ── Warning flags (CONTRIBUTING.md) ─────────────────────────────────────────
-set(ELYSC_WARN_FLAGS
-    -Wall -Wextra -Wpedantic
-    -Wconversion -Wsign-conversion
-    -Wshadow -Wnon-virtual-dtor -Wold-style-cast
-    -Woverloaded-virtual -Wnull-dereference
-)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(ElysiaOptions)
 
 # ── Standard library sources ─────────────────────────────────────────────────
 set(ELYSC_STDLIB_SOURCE_FILES
@@ -74,16 +69,10 @@ add_executable(elysc
     Source/src/main.cpp
     ${ELYSC_LIB_SOURCES}
 )
-target_compile_options(elysc PRIVATE -freflection ${ELYSC_WARN_FLAGS})
 target_include_directories(elysc PRIVATE Source/include Source/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(elysc PRIVATE elysc_project_options)
 
 install(TARGETS elysc RUNTIME DESTINATION bin)
-
-# Sanitizers in Debug builds
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(elysc PRIVATE -fsanitize=address,undefined)
-    target_link_options(elysc PRIVATE -fsanitize=address,undefined)
-endif()
 
 # ── Tests ────────────────────────────────────────────────────────────────────
 option(ELYSC_BUILD_TESTS "Build ElysiaScript unit tests" ON)
@@ -129,9 +118,10 @@ add_executable(elysc_tests
     Source/tests/test_checker.cpp
     ${ELYSC_LIB_SOURCES}
 )
-target_compile_options(elysc_tests PRIVATE -freflection ${ELYSC_WARN_FLAGS})
 target_include_directories(elysc_tests PRIVATE Source/include Source/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(elysc_tests PRIVATE GTest::gtest_main)
+target_link_libraries(elysc_tests PRIVATE
+    elysc_project_options
+    GTest::gtest_main)
 
 include(GoogleTest)
 gtest_discover_tests(elysc_tests)

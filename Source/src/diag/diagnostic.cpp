@@ -44,7 +44,8 @@ void DiagnosticEngine::render(std::ostream& os, const SourceManager& sm) const {
             auto text = sm.line_text(d.span.line);
             os << "  " << text << '\n';
             os << "  ";
-            uint16_t col = d.span.column > 0 ? d.span.column - 1u : 0u;
+            uint16_t col =
+                d.span.column > 0 ? static_cast<uint16_t>(d.span.column - 1u) : uint16_t{0};
             for (uint16_t i = 0; i < col; ++i) { os << ' '; }
             // First caret ^ then tildes ~~~ for span length
             uint16_t len = std::max<uint16_t>(d.span.length, 1u);

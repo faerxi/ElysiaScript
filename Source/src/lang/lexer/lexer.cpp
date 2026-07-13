@@ -213,7 +213,7 @@ bool Lexer::match(std::string_view target) const noexcept
         [this](auto const& pair)
         {
             auto const [idx, c] = pair;
-            return this->lookahead(idx) == c;
+            return this->lookahead(static_cast<size_t>(idx)) == c;
         });
 }
 
@@ -238,7 +238,7 @@ Token Lexer::make(TokenKind k, size_t start) const noexcept
     uint16_t len = static_cast<uint16_t>(std::min<size_t>(_pos - start, 0xFFFFu));
     Token t;
     t.kind = k;
-    t.span = _sm.make_span(start, len);
+    t.span = _sm.make_span(static_cast<uint32_t>(start), len);
     return t;
 }
 
@@ -265,7 +265,8 @@ Token Lexer::make_float(size_t start, double v) const noexcept
 
 Token Lexer::error_tok(size_t start, std::string msg)
 {
-    _diag.error(_sm.make_span(start, static_cast<uint16_t>(_pos - start)), msg);
+    _diag.error(_sm.make_span(static_cast<uint32_t>(start), static_cast<uint16_t>(_pos - start)),
+                msg);
     return make_str(TokenKind::Error, start, std::move(msg));
 }
 
@@ -1018,7 +1019,7 @@ Token Lexer::next()
             {
                 Token semi;
                 semi.kind = TokenKind::Semicolon;
-                semi.span = _sm.make_span(ws_start, 0);
+                semi.span = _sm.make_span(static_cast<uint32_t>(ws_start), 0);
                 return semi;
             }
         }
@@ -1033,7 +1034,7 @@ Token Lexer::next()
             _prev_triggers_semi = false;
             Token semi;
             semi.kind = TokenKind::Semicolon;
-            semi.span = _sm.make_span(_pos, 0);
+            semi.span = _sm.make_span(static_cast<uint32_t>(_pos), 0);
             return semi;
         }
         return make(TokenKind::Eof, _pos);
