@@ -361,7 +361,7 @@ Token Lexer::read_number()
 
     bool is_float = false;
     // Check for fractional part: '.' followed by a digit (not '..' range)
-    if (current() == '.' && match(isdigit) )
+    if (current() == '.' && match(isdigit, 1))
     {
         is_float = true;
         advance(); // consume '.'
