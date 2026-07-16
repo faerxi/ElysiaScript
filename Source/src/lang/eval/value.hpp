@@ -273,7 +273,7 @@ struct AsyncVal
 /// collections (copy-on-write semantics can be added later).
 class Value
 {
-public:
+  public:
     Value() noexcept; ///< Default: nil
     ~Value();
 
@@ -455,7 +455,7 @@ public:
 
     [[nodiscard]] std::partial_ordering operator<=>(const Value& o) const noexcept;
 
-private:
+  private:
     ValueKind _kind{ValueKind::Nil};
 
     // Immediate scalar fields
@@ -470,8 +470,7 @@ private:
     // Non-scalar payload (kind-dependent).
     std::shared_ptr<void> _payload;
 
-    template <typename T>
-    [[nodiscard]] std::shared_ptr<T> payload_as() const noexcept
+    template <typename T> [[nodiscard]] std::shared_ptr<T> payload_as() const noexcept
     {
         return std::static_pointer_cast<T>(_payload);
     }

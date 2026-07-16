@@ -139,10 +139,9 @@ Value Value::deep_clone() const
             auto error = payload_as<ErrorVal>();
             if (error)
             {
-                out._payload = std::make_shared<ErrorVal>(
-                    ErrorVal{error->type_name,
-                             error->inner ? std::make_shared<Value>(error->inner->deep_clone())
-                                          : nullptr});
+                out._payload = std::make_shared<ErrorVal>(ErrorVal{
+                    error->type_name,
+                    error->inner ? std::make_shared<Value>(error->inner->deep_clone()) : nullptr});
             }
             break;
         }
@@ -155,8 +154,9 @@ Value Value::deep_clone() const
             if (some_val)
             {
                 SomeVal some;
-                some.inner =
-                    some_val->inner ? std::make_shared<Value>(some_val->inner->deep_clone()) : nullptr;
+                some.inner = some_val->inner
+                                 ? std::make_shared<Value>(some_val->inner->deep_clone())
+                                 : nullptr;
                 some.vtable = some_val->vtable;
                 out._payload = std::make_shared<SomeVal>(std::move(some));
             }
@@ -635,8 +635,7 @@ std::string Value::to_display() const
         case ValueKind::Closure:
         {
             auto closure = payload_as<ClosureVal>();
-            return "<func" + (closure && !closure->name.empty() ? " " + closure->name : "") +
-                   ">";
+            return "<func" + (closure && !closure->name.empty() ? " " + closure->name : "") + ">";
         }
         case ValueKind::StructType:
         {
@@ -721,7 +720,7 @@ std::string Value::to_debug() const
 }
 
 // ── Equality ──────────────────────────────────────────────────────────────────
-bool Value::operator ==(Value const& o) const noexcept
+bool Value::operator==(Value const& o) const noexcept
 {
     if (_kind != o._kind)
     {
@@ -771,7 +770,8 @@ bool Value::operator ==(Value const& o) const noexcept
         {
             auto lhs = payload_as<EnumVal>();
             auto rhs = o.payload_as<EnumVal>();
-            return lhs && rhs && lhs->enum_name == rhs->enum_name && lhs->case_name == rhs->case_name &&
+            return lhs && rhs && lhs->enum_name == rhs->enum_name &&
+                   lhs->case_name == rhs->case_name &&
                    ((lhs->fields && rhs->fields) ? *lhs->fields == *rhs->fields
                                                  : lhs->fields == rhs->fields);
         }
@@ -787,7 +787,7 @@ bool Value::operator ==(Value const& o) const noexcept
     }
 }
 
-std::partial_ordering Value::operator <=>(Value const& o) const noexcept
+std::partial_ordering Value::operator<=>(Value const& o) const noexcept
 {
     if (_kind == ValueKind::Int && o._kind == ValueKind::Int)
     {
