@@ -60,8 +60,8 @@ compile_commands.json
 .DS_Store
 
 # Local IDE / automation state
-.github/
 .idea/
+.worktrees/
 
 # vcpkg
 vcpkg_installed/

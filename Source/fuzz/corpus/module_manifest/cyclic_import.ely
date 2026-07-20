@@ -1,0 +1,7 @@
+module App.A
+import App.B.value
+export let value = 1
+
+module App.B
+import App.A.value
+export let value = 2

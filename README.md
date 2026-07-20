@@ -65,6 +65,39 @@ Run a file with:
 Build/Mac/Debug/elysc Examples/01_basics.ely
 ```
 
+## Verification
+
+The local project gate configures GCC 16, runs format/static-analysis checks, builds
+`elysc` and `elysc_tests` with ASan/UBSan, runs CTest, smoke-tests the standalone fuzz
+drivers, and verifies the VS Code extension:
+
+```sh
+Scripts/check.sh
+```
+
+Run sanitizer checks directly with:
+
+```sh
+Scripts/sancheck.sh
+```
+
+Pipeline requirements and CI runner expectations are documented in
+[Docs/PIPELINE.md](Docs/PIPELINE.md).
+
+Useful environment overrides include `CC`, `CXX`, `CMAKE`, `BUILD_DIR`,
+`FUZZ_BUILD_DIR`, `CLANG_FORMAT`, `CLANG_TIDY`, and `NPM`.
+
+For a narrower C++ loop:
+
+```sh
+cmake --build Build/Optimization --target elysc elysc_tests
+ctest --test-dir Build/Optimization -j 8 --output-on-failure
+```
+
+To verify sanitizer linkage explicitly, configure with `-DELYSC_ENABLE_SANITIZERS=ON`
+and build `elysc_tests` with `--verbose`; the test link command should contain
+`-fsanitize=address,undefined -fno-omit-frame-pointer`.
+
 ## Examples
 
 The `Examples` directory contains small executable language samples. After building, check them
@@ -84,4 +117,7 @@ The VS Code extension lives in `Tools/VSCode`:
 cd Tools/VSCode
 npm install
 npm run compile
+npm run lint
+npm test
+npm run audit
 ```

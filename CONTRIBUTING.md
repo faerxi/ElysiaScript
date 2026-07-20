@@ -16,7 +16,8 @@ Treat warnings as errors in CI:
 - `-Werror`
 
 ### Build profiles
-- **Debug/CI**: sanitizers enabled (`address`, `undefined`)
+- **Debug/local gate**: ASan + UBSan enabled with frame pointers
+- **Thread-safety gate**: TSan enabled in a separate build, never mixed with ASan/UBSan
 - **Release**: optimized (`-O3`) and optionally LTO
 
 ### CMake test dependency
@@ -53,6 +54,11 @@ To configure only the compiler executable while offline, disable tests temporari
 ```sh
 cmake -S . -B Build/Mac/Debug -DELYSC_BUILD_TESTS=OFF
 ```
+
+Project-level warnings and sanitizers are attached through `elysc_project_options`.
+Use `ELYSC_ENABLE_SANITIZERS=ON` for ASan/UBSan, `ELYSC_ENABLE_TSAN=ON` for TSan, and
+`ELYSC_WARNINGS_AS_ERRORS=ON` for CI-style warning enforcement. ASan/UBSan and TSan are
+mutually exclusive.
 
 Using an installed GTest package is opt-in and should only be used when it was built with a
 compatible compiler and C++ standard library:
@@ -164,10 +170,31 @@ Guidelines:
 
 ## Testing and CI
 Required checks:
-- Formatting (`clang-format --dry-run --Werror`)
-- Lint/static analysis (`clang-tidy`)
-- Unit tests
-- Sanitizer test runs in CI (ASan + UBSan at minimum)
+- Formatting dry-run through `git-clang-format`
+- Static analysis with `clang-tidy` on reflection-free translation units
+- `elysc` and `elysc_tests` build with GCC 16
+- CTest
+- Standalone fuzz-driver smoke tests
+- VS Code extension compile, lint, test, and audit
+- Sanitizer test runs with ASan + UBSan; TSan runs in an independent configuration
+
+Run the local gate with:
+
+```sh
+Scripts/check.sh
+```
+
+Run the sanitizer gate with:
+
+```sh
+Scripts/sancheck.sh
+```
+
+Use `CC`, `CXX`, `BUILD_DIR`, `FUZZ_BUILD_DIR`, `CLANG_FORMAT`, `CLANG_TIDY`, and `NPM`
+to override local tool paths without editing the script.
+
+See [Docs/PIPELINE.md](Docs/PIPELINE.md) for CI runner requirements and the required
+ASan/UBSan, TSan, and Node job split.
 
 Recommended:
 - Property/fuzz tests for parsing and untrusted input boundaries

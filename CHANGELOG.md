@@ -1,5 +1,55 @@
 # Changelog
 
+## v0.3 - Runtime hardening and release gates
+
+Released: 2026-07-20
+
+ElysiaScript v0.3 hardens the compiler runtime, module system, host boundaries,
+and local release pipeline. This release keeps the source tree focused on project
+code, documentation, tests, and automation artifacts required to build and verify
+the project.
+
+### Compiler And Runtime
+
+- Split the evaluator and checker into smaller translation units while keeping
+  `elysc_lib` shared by the CLI and tests.
+- Added explicit runtime lifecycle ownership through `ModuleRuntime`, including
+  environment lifetime regression coverage.
+- Added typed value payload handling, copy-on-write behavior, bounded cloning,
+  and checked integer semantics for overflow-sensitive operations.
+- Hardened trait-qualified calls, module loading, manifest parsing, diagnostics,
+  source management, and runner option handling.
+
+### Host Boundaries And Security
+
+- Added deny-by-default host capabilities for filesystem and process access.
+- Added POSIX process and sandbox filesystem boundaries with regression tests.
+- Added [Docs/SECURITY.md](Docs/SECURITY.md) to document the security model,
+  resource limits, runtime lifecycle, and host integration boundaries.
+
+### Verification And Automation
+
+- Added [Scripts/check.sh](Scripts/check.sh) as the local project gate for format,
+  static analysis, ASan/UBSan builds, CTest, fuzz smoke tests, and VS Code checks.
+- Added [Scripts/sancheck.sh](Scripts/sancheck.sh) for sanitizer verification,
+  with TSan treated as an optional probe unless explicitly required.
+- Added [Docs/PIPELINE.md](Docs/PIPELINE.md) for GCC 16, CMake 4, sanitizer,
+  fuzzing, and VS Code CI expectations.
+- Added `.github/workflows/vscode-extension.yml` for the VS Code extension
+  automation path.
+
+### VS Code Extension
+
+- Hardened compiler process execution with cancellation, timeout, and output
+  bounds.
+- Added diagnostics and process-runner tests for extension-side compiler
+  integration.
+
+### Repository Hygiene
+
+- Added `.gitattributes` for line-ending normalization.
+- Removed transition planning artifacts from the release tree.
+
 ## v0.2 - VS Code tooling baseline
 
 Released: 2026-07-07
