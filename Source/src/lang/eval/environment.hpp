@@ -2,6 +2,7 @@
 
 #include "value.hpp"
 
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -12,6 +13,8 @@
 namespace elysc
 {
 
+class EnvironmentDomain;
+
 /// Lexical scope chain.  Each Environment has an optional parent pointer;
 /// name lookup walks the chain toward the root.
 class Environment : public std::enable_shared_from_this<Environment>
@@ -19,9 +22,16 @@ class Environment : public std::enable_shared_from_this<Environment>
   public:
     /// Create a root environment (no parent).
     static std::shared_ptr<Environment> make_root();
+    static std::shared_ptr<Environment> make_root(std::shared_ptr<EnvironmentDomain> domain);
 
     /// Create a child environment.
     static std::shared_ptr<Environment> make_child(std::shared_ptr<Environment> parent);
+    static std::shared_ptr<Environment> make_child(std::shared_ptr<Environment> parent,
+                                                   std::shared_ptr<EnvironmentDomain> domain);
+
+    ~Environment();
+
+    [[nodiscard]] static std::size_t live_instance_count() noexcept;
 
     // ── Binding API ───────────────────────────────────────────────────────────
     /// Define a runtime value entity in THIS scope.
@@ -55,9 +65,13 @@ class Environment : public std::enable_shared_from_this<Environment>
     [[nodiscard]] bool has_mutable_binding() const;
 
     [[nodiscard]] std::shared_ptr<Environment> parent() const { return _parent; }
+    [[nodiscard]] std::shared_ptr<EnvironmentDomain> domain() const { return _domain.lock(); }
 
   private:
-    Environment() = default;
+    friend class EnvironmentDomain;
+
+    Environment();
+    void clear_for_teardown();
 
     struct Slot
     {
@@ -70,6 +84,7 @@ class Environment : public std::enable_shared_from_this<Environment>
 
     std::map<std::string, std::shared_ptr<Slot>, std::less<>> _bindings;
     std::shared_ptr<Environment> _parent;
+    std::weak_ptr<EnvironmentDomain> _domain;
     mutable std::mutex _mutex;
 };
 

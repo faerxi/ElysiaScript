@@ -1,19 +1,65 @@
 #include "environment.hpp"
 
+#include "environment_domain.hpp"
+
+#include <atomic>
 #include <ranges>
 
 namespace elysc
 {
+
+namespace
+{
+std::atomic<std::size_t> live_environments{0};
+} // namespace
+
+Environment::Environment()
+{
+    live_environments.fetch_add(1, std::memory_order_relaxed);
+}
+
+Environment::~Environment()
+{
+    live_environments.fetch_sub(1, std::memory_order_relaxed);
+}
+
+std::size_t Environment::live_instance_count() noexcept
+{
+    return live_environments.load(std::memory_order_relaxed);
+}
 
 std::shared_ptr<Environment> Environment::make_root()
 {
     return std::shared_ptr<Environment>(new Environment{});
 }
 
+std::shared_ptr<Environment> Environment::make_root(std::shared_ptr<EnvironmentDomain> domain)
+{
+    auto env = std::shared_ptr<Environment>(new Environment{});
+    env->_domain = domain;
+    if (domain)
+    {
+        domain->register_environment(env);
+    }
+    return env;
+}
+
 std::shared_ptr<Environment> Environment::make_child(std::shared_ptr<Environment> parent)
+{
+    auto domain = parent ? parent->domain() : nullptr;
+    return make_child(std::move(parent), std::move(domain));
+}
+
+std::shared_ptr<Environment> Environment::make_child(std::shared_ptr<Environment> parent,
+                                                     std::shared_ptr<EnvironmentDomain> domain)
 {
     auto env = std::shared_ptr<Environment>(new Environment{});
     env->_parent = std::move(parent);
+    env->_domain = domain;
+    if (domain)
+    {
+        domain->register_environment(env);
+    }
     return env;
 }
 
@@ -105,7 +151,7 @@ std::optional<Value> Environment::lookup(std::string const& name) const
         if (slot)
         {
             std::scoped_lock lock(slot->mutex);
-            return slot->value.deep_clone();
+            return slot->value;
         }
         env = env->_parent.get();
     }
@@ -183,6 +229,13 @@ bool Environment::has_mutable_binding() const
         env = env->_parent.get();
     }
     return false;
+}
+
+void Environment::clear_for_teardown()
+{
+    std::scoped_lock lock(_mutex);
+    _bindings.clear();
+    _parent.reset();
 }
 
 } // namespace elysc

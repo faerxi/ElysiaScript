@@ -3,7 +3,10 @@
 #include "lang/lexer/lexer.hpp"
 
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
 #include <meta>
 #include <utility>
 
@@ -56,6 +59,22 @@ static std::vector<TokenKind> kinds(std::string_view src)
     return ks;
 }
 
+static std::vector<Token> lex_integer_overflow(std::string_view src)
+{
+    SourceManager sm{std::string{src}};
+    DiagnosticEngine diag;
+    Lexer lexer{sm, diag};
+    auto tokens = lexer.tokenize_all();
+    EXPECT_TRUE(diag.has_errors());
+    if (diag.diagnostics().empty())
+    {
+        ADD_FAILURE() << "expected integer literal overflow diagnostic";
+        return tokens;
+    }
+    EXPECT_EQ(diag.diagnostics().front().message, "integer literal overflow");
+    return tokens;
+}
+
 // ── Integer literals ──────────────────────────────────────────────────────────
 TEST(Lexer, DecimalInt)
 {
@@ -77,6 +96,52 @@ TEST(Lexer, BinaryInt)
     auto toks = lex("0b1010");
     EXPECT_EQ(toks[0].kind, TokenKind::Integral);
     EXPECT_EQ(toks[0].int_val, 10);
+}
+TEST(Lexer, DecimalIntMax)
+{
+    auto tokens = lex("9223372036854775807");
+    EXPECT_EQ(tokens[0].kind, TokenKind::Integral);
+    EXPECT_EQ(tokens[0].int_val, std::numeric_limits<int64_t>::max());
+}
+TEST(Lexer, DecimalIntOverflow)
+{
+    EXPECT_EQ(lex_integer_overflow("9223372036854775808")[0].kind, TokenKind::Error);
+}
+TEST(Lexer, HexIntMax)
+{
+    auto token = lex("0x7FFFFFFFFFFFFFFF")[0];
+    EXPECT_EQ(token.kind, TokenKind::Integral);
+    EXPECT_EQ(token.int_val, std::numeric_limits<int64_t>::max());
+}
+TEST(Lexer, HexIntOverflow)
+{
+    EXPECT_EQ(lex_integer_overflow("0x8000000000000000")[0].kind, TokenKind::Error);
+}
+TEST(Lexer, BinaryIntMax)
+{
+    auto text = std::string{"0b"} + std::string(63, '1');
+    auto token = lex(text)[0];
+    EXPECT_EQ(token.kind, TokenKind::Integral);
+    EXPECT_EQ(token.int_val, std::numeric_limits<int64_t>::max());
+}
+TEST(Lexer, BinaryIntOverflow)
+{
+    auto text = std::string{"0b1"} + std::string(63, '0');
+    EXPECT_EQ(lex_integer_overflow(text)[0].kind, TokenKind::Error);
+}
+TEST(Lexer, IntegerLiteralTenThousandDigits)
+{
+    EXPECT_EQ(lex_integer_overflow(std::string(10'000, '9'))[0].kind, TokenKind::Error);
+}
+TEST(Lexer, HexIntegerLiteralTenThousandDigits)
+{
+    auto text = std::string{"0x"} + std::string(10'000, 'F');
+    EXPECT_EQ(lex_integer_overflow(text)[0].kind, TokenKind::Error);
+}
+TEST(Lexer, BinaryIntegerLiteralTenThousandDigits)
+{
+    auto text = std::string{"0b"} + std::string(10'000, '1');
+    EXPECT_EQ(lex_integer_overflow(text)[0].kind, TokenKind::Error);
 }
 
 // ── Float literals ────────────────────────────────────────────────────────────
@@ -288,8 +353,8 @@ TEST(Lexer, AsiLookaheadDoesNotDiagnoseExpressionStarts)
     bool saw_integer_expr = false;
     for (const auto& tok : toks)
     {
-        saw_integer_expr = saw_integer_expr ||
-                           (tok.kind == TokenKind::Integral && tok.int_val == 21);
+        saw_integer_expr =
+            saw_integer_expr || (tok.kind == TokenKind::Integral && tok.int_val == 21);
     }
     EXPECT_TRUE(saw_integer_expr);
 }
@@ -414,4 +479,120 @@ TEST(Lexer, UnterminatedString)
     Lexer lex{sm, diag};
     auto toks = lex.tokenize_all();
     EXPECT_TRUE(diag.has_errors());
+}
+
+TEST(ExecutionLimits, DefaultsMatchDocumentedBudgets)
+{
+    const ExecutionLimits limits;
+    EXPECT_EQ(limits.source_bytes, 64U * 1024U * 1024U);
+    EXPECT_EQ(limits.line_bytes, 1U * 1024U * 1024U);
+    EXPECT_EQ(limits.diagnostics, 200U);
+    EXPECT_EQ(limits.parser_recursion, 256U);
+    EXPECT_EQ(limits.checker_recursion, 256U);
+    EXPECT_EQ(limits.evaluator_recursion, 256U);
+    EXPECT_EQ(limits.ast_nodes, 1'000'000U);
+    EXPECT_EQ(limits.import_depth, 64U);
+    EXPECT_EQ(limits.modules_per_run, 1'024U);
+    EXPECT_EQ(limits.collection_elements, 1'000'000U);
+    EXPECT_EQ(limits.directory_entries, 100'000U);
+    EXPECT_EQ(limits.content_bytes, 64U * 1024U * 1024U);
+    EXPECT_EQ(limits.process_stdout_bytes, 16U * 1024U * 1024U);
+    EXPECT_EQ(limits.process_stderr_bytes, 16U * 1024U * 1024U);
+}
+
+TEST(ExecutionLimits, RecursionGuardDecrementsOnEarlyReturn)
+{
+    std::size_t depth = 0;
+    const auto return_early = [&]
+    {
+        RecursionGuard guard{depth, 1};
+        ASSERT_TRUE(guard);
+        EXPECT_EQ(depth, 1U);
+        return;
+    };
+
+    return_early();
+
+    EXPECT_EQ(depth, 0U);
+}
+
+TEST(SourceManagerLimits, AcceptsAtLimitAndRejectsOverLimit)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->source_bytes = 4;
+    limits->line_bytes = 4;
+
+    SourceManager accepted{"1234", "<accepted>", limits};
+    EXPECT_TRUE(accepted.valid());
+
+    SourceManager rejected{"12345", "<rejected>", limits};
+    EXPECT_FALSE(rejected.valid());
+    EXPECT_EQ(rejected.error(), "source exceeds 4 byte limit");
+}
+
+TEST(SourceManagerLimits, RejectsOverlongLine)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->source_bytes = 16;
+    limits->line_bytes = 3;
+
+    SourceManager accepted{"123\n12", "<accepted>", limits};
+    EXPECT_TRUE(accepted.valid());
+
+    SourceManager rejected{"1234\n", "<rejected>", limits};
+    EXPECT_FALSE(rejected.valid());
+    EXPECT_EQ(rejected.error(), "line exceeds 3 byte limit");
+}
+
+TEST(SourceManagerLimits, FileReadChecksSizeBeforeReading)
+{
+    const auto path = std::filesystem::temp_directory_path() / "elysc_source_limit_test.ely";
+    {
+        std::ofstream output{path, std::ios::binary};
+        output << "12345";
+    }
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->source_bytes = 4;
+    std::string error;
+
+    auto source = SourceManager::from_file(path.string(), &error, limits);
+
+    std::filesystem::remove(path);
+    EXPECT_FALSE(source.valid());
+    EXPECT_EQ(error, "source exceeds 4 byte limit");
+}
+
+TEST(DiagnosticLimits, StoresLimitThenSingleTerminalDiagnostic)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->diagnostics = 2;
+    DiagnosticEngine diag{limits};
+
+    diag.error({}, "one");
+    diag.warning({}, "two");
+    diag.error({}, "three");
+    diag.error({}, "four");
+
+    ASSERT_EQ(diag.diagnostics().size(), 3U);
+    EXPECT_EQ(diag.diagnostics()[0].message, "one");
+    EXPECT_EQ(diag.diagnostics()[1].message, "two");
+    EXPECT_EQ(diag.diagnostics()[2].message, "too many diagnostics");
+    EXPECT_EQ(diag.error_count(), 2U);
+}
+
+TEST(SourceSpan, SupportsWideColumnsAndLengths)
+{
+    static_assert(sizeof(SourceSpan) == 16);
+    SourceManager source{std::string(70'000, 'x')};
+    const auto span = source.make_span(69'999U, 69'000U);
+    EXPECT_EQ(span.column, 70'000U);
+    EXPECT_EQ(span.length, 69'000U);
+}
+
+TEST(SourceSpan, CheckedSourceIndexRejectsNarrowingOverflow)
+{
+    const auto max = static_cast<std::size_t>(std::numeric_limits<uint32_t>::max());
+    ASSERT_TRUE(checked_source_index(max).has_value());
+    EXPECT_EQ(*checked_source_index(max), std::numeric_limits<uint32_t>::max());
+    EXPECT_FALSE(checked_source_index(max + 1U).has_value());
 }

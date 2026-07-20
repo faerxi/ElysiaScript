@@ -3,10 +3,10 @@
 #include "lang/ast/printer.hpp"
 #include "lang/lexer/lexer.hpp"
 #include "lang/parser/parser.hpp"
-
-#include <gtest/gtest.h>
+#include "runtime/execution_limits.hpp"
 
 #include <filesystem>
+#include <gtest/gtest.h>
 #include <sstream>
 #include <vector>
 
@@ -59,6 +59,96 @@ TEST(Parser, IntLit)
     ASSERT_NE(node, nullptr);
     EXPECT_TRUE(node->is<ast::IntLit>());
     EXPECT_EQ(node->get<ast::IntLit>().value, 42);
+}
+
+TEST(ParserLimits, RecursionAcceptsAtLimitAndRejectsOverLimit)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->parser_recursion = 3;
+
+    SourceManager accepted_source{"((1))"};
+    DiagnosticEngine accepted_diag{limits};
+    Lexer accepted_lexer{accepted_source, accepted_diag};
+    Parser accepted_parser{accepted_lexer, accepted_diag, limits};
+    EXPECT_NE(accepted_parser.parse_expr(), nullptr);
+    EXPECT_FALSE(accepted_diag.has_errors());
+
+    SourceManager rejected_source{"(((1)))"};
+    DiagnosticEngine rejected_diag{limits};
+    Lexer rejected_lexer{rejected_source, rejected_diag};
+    Parser rejected_parser{rejected_lexer, rejected_diag, limits};
+    EXPECT_EQ(rejected_parser.parse_expr(), nullptr);
+    ASSERT_TRUE(rejected_diag.has_errors());
+    EXPECT_EQ(rejected_diag.diagnostics().back().message, "parser recursion limit exceeded");
+}
+
+TEST(ParserLimits, AstNodeFactoryAcceptsAtLimitAndRejectsOverLimit)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->ast_nodes = 3;
+
+    SourceManager accepted_source{"1\n2"};
+    DiagnosticEngine accepted_diag{limits};
+    Lexer accepted_lexer{accepted_source, accepted_diag};
+    Parser accepted_parser{accepted_lexer, accepted_diag, limits};
+    EXPECT_NE(accepted_parser.parse_program(), nullptr);
+    EXPECT_FALSE(accepted_diag.has_errors());
+
+    limits = std::make_shared<ExecutionLimits>(*limits);
+    limits->ast_nodes = 2;
+    SourceManager rejected_source{"1\n2"};
+    DiagnosticEngine rejected_diag{limits};
+    Lexer rejected_lexer{rejected_source, rejected_diag};
+    Parser rejected_parser{rejected_lexer, rejected_diag, limits};
+    EXPECT_EQ(rejected_parser.parse_program(), nullptr);
+    ASSERT_TRUE(rejected_diag.has_errors());
+    EXPECT_EQ(rejected_diag.diagnostics().back().message, "AST node limit exceeded");
+}
+
+TEST(ParserLimits, InterpolationSharesAstNodeBudget)
+{
+    auto accepted_limits = std::make_shared<ExecutionLimits>();
+    accepted_limits->ast_nodes = 2;
+    SourceManager accepted_source{"\"{1}\""};
+    DiagnosticEngine accepted_diag{accepted_limits};
+    Lexer accepted_lexer{accepted_source, accepted_diag};
+    Parser accepted_parser{accepted_lexer, accepted_diag, accepted_limits};
+    EXPECT_NE(accepted_parser.parse_expr(), nullptr);
+    EXPECT_FALSE(accepted_diag.has_errors());
+
+    auto rejected_limits = std::make_shared<ExecutionLimits>(*accepted_limits);
+    rejected_limits->ast_nodes = 1;
+    SourceManager rejected_source{"\"{1}\""};
+    DiagnosticEngine rejected_diag{rejected_limits};
+    Lexer rejected_lexer{rejected_source, rejected_diag};
+    Parser rejected_parser{rejected_lexer, rejected_diag, rejected_limits};
+    EXPECT_EQ(rejected_parser.parse_expr(), nullptr);
+    ASSERT_TRUE(rejected_diag.has_errors());
+    EXPECT_EQ(rejected_diag.diagnostics().back().message, "AST node limit exceeded");
+}
+
+TEST(ParserLimits, ElseIfRecursionUsesParserBudget)
+{
+    constexpr std::string_view source =
+        "if true { 1 } else if true { 2 } else if true { 3 } else { 4 }";
+    auto accepted_limits = std::make_shared<ExecutionLimits>();
+    accepted_limits->parser_recursion = 16;
+    SourceManager accepted_source{std::string{source}};
+    DiagnosticEngine accepted_diag{accepted_limits};
+    Lexer accepted_lexer{accepted_source, accepted_diag};
+    Parser accepted_parser{accepted_lexer, accepted_diag, accepted_limits};
+    EXPECT_NE(accepted_parser.parse_expr(), nullptr);
+    EXPECT_FALSE(accepted_diag.has_errors());
+
+    auto rejected_limits = std::make_shared<ExecutionLimits>(*accepted_limits);
+    rejected_limits->parser_recursion = 4;
+    SourceManager rejected_source{std::string{source}};
+    DiagnosticEngine rejected_diag{rejected_limits};
+    Lexer rejected_lexer{rejected_source, rejected_diag};
+    Parser rejected_parser{rejected_lexer, rejected_diag, rejected_limits};
+    EXPECT_EQ(rejected_parser.parse_expr(), nullptr);
+    ASSERT_TRUE(rejected_diag.has_errors());
+    EXPECT_EQ(rejected_diag.diagnostics().back().message, "parser recursion limit exceeded");
 }
 
 TEST(Parser, RefTypeAnnotation)
@@ -152,12 +242,9 @@ TEST(Parser, IntrinsicLetKeepsEmptyEqualsCompatibility)
 TEST(Parser, StandardLibrarySourcesParse)
 {
     const std::vector<std::filesystem::path> paths{
-        "Source/stdlib/Core.ely",
-        "Source/stdlib/OS.ely",
-        "Source/stdlib/OS/Shell.ely",
-        "Source/stdlib/Collections/Query.ely",
-        "Source/stdlib/Concurrency.ely",
-        "Source/stdlib/Std/Macros.ely",
+        "Source/stdlib/Core.ely",        "Source/stdlib/OS.ely",
+        "Source/stdlib/OS/Shell.ely",    "Source/stdlib/Collections/Query.ely",
+        "Source/stdlib/Concurrency.ely", "Source/stdlib/Std/Macros.ely",
     };
     for (const auto& path : paths)
     {

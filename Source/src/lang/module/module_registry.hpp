@@ -1,8 +1,11 @@
 #pragma once
 
 #include "lang/eval/environment.hpp"
+#include "lang/module/module_loader.hpp"
 #include "lang/types/type_info.hpp"
+#include "runtime/execution_limits.hpp"
 
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -14,6 +17,58 @@
 
 namespace elysc
 {
+
+class ModuleRuntime;
+struct ModuleLoadTicketState;
+
+enum class ModuleState
+{
+    Absent,
+    Compiling,
+    Compiled,
+    Instantiating,
+    Loaded,
+    Failed,
+};
+
+struct PackageContext
+{
+    std::string root;
+    std::string name;
+    std::string version;
+
+    [[nodiscard]] std::string identity() const { return name.empty() ? root : name; }
+    friend bool operator==(const PackageContext&, const PackageContext&) = default;
+};
+
+struct ModuleSnapshot
+{
+    std::string path;
+    ModuleState state{ModuleState::Absent};
+    std::set<std::string> exports;
+    std::set<std::string> internals;
+    std::unordered_map<std::string, TypeInfo> export_types;
+    std::unordered_map<std::string, TypeInfo> internal_types;
+    PackageContext package;
+    std::string failure;
+};
+
+class ModuleLoadTicket
+{
+  public:
+    ModuleLoadTicket() = default;
+    ModuleLoadTicket(std::shared_ptr<ModuleLoadTicketState> state, bool leader);
+
+    [[nodiscard]] bool is_leader() const noexcept { return _leader; }
+    [[nodiscard]] std::shared_future<std::shared_ptr<const ModuleSnapshot>> future() const;
+    [[nodiscard]] std::shared_ptr<const ModuleSnapshot> wait() const;
+
+  private:
+    friend class ModuleRegistry;
+
+    std::shared_ptr<ModuleLoadTicketState> _state;
+    bool _leader{false};
+};
 
 /// Registry of loaded modules.  Shared between the TypeChecker and Evaluator.
 ///
@@ -27,6 +82,8 @@ namespace elysc
 class ModuleRegistry
 {
   public:
+    ~ModuleRegistry();
+
     struct PackageInfo
     {
         std::string root;
@@ -47,6 +104,12 @@ class ModuleRegistry
         std::string package_root;    ///< Directory containing package.lang, if any
         std::string package_name;    ///< Parsed package.lang package name, if declared
         std::string package_version; ///< Parsed package.lang version, if declared
+        ModuleState state{ModuleState::Absent};
+        std::shared_ptr<CompiledModule> compiled;
+        std::shared_ptr<ModuleRuntime> runtime;
+        std::shared_ptr<ModuleLoadTicketState> compile_ticket;
+        std::shared_ptr<ModuleLoadTicketState> instantiate_ticket;
+        std::string failure;
         bool loaded{false};
         bool loading{false}; ///< Cycle detection flag
     };
@@ -70,24 +133,43 @@ class ModuleRegistry
                                  std::string package_root = {}, std::string package_name = {},
                                  std::string package_version = {});
 
-    /// Reserve a module entry while it is being loaded or checked.
-    ModuleInfo* reserve_module(std::string path);
+    [[nodiscard]] std::optional<ModuleSnapshot> snapshot(const std::string& path) const;
+    [[nodiscard]] std::shared_ptr<CompiledModule> compiled_artifact(const std::string& path) const;
+    [[nodiscard]] std::shared_ptr<ModuleRuntime> runtime_artifact(const std::string& path) const;
+    [[nodiscard]] std::shared_ptr<Environment> environment_artifact(const std::string& path) const;
 
-    /// Find an already-registered module; nullptr if not found.
-    [[nodiscard]] ModuleInfo* find(const std::string& path);
+    // ── Atomic two-phase lifecycle transitions ───────────────────────────────
+    [[nodiscard]] ModuleState state(const std::string& path) const;
+    [[nodiscard]] ModuleLoadTicket begin_compile_ticket(const std::string& path);
+    bool begin_compile(const std::string& path);
+    bool complete_compile(const std::string& path, std::shared_ptr<CompiledModule> compiled);
+    [[nodiscard]] ModuleLoadTicket begin_instantiate_ticket(const std::string& path);
+    bool begin_instantiate(const std::string& path);
+    bool complete_instantiate(const std::string& path, std::shared_ptr<ModuleRuntime> runtime,
+                              std::shared_ptr<Environment> env, std::set<std::string> exports,
+                              std::set<std::string> internals,
+                              std::unordered_map<std::string, TypeInfo> export_types,
+                              std::unordered_map<std::string, TypeInfo> internal_types);
+    void fail(const std::string& path, std::string failure);
+    [[nodiscard]] std::shared_ptr<ModuleRuntime> unload(const std::string& path);
+    [[nodiscard]] std::vector<std::shared_ptr<ModuleRuntime>> clear_session();
+    void detach_runtime(const std::string& path, const ModuleRuntime* expected);
 
     // ── Current-module tracking (for export collection) ───────────────────────
     void set_current(std::string path);
     [[nodiscard]] std::string current() const;
     bool set_current_package_root(std::string root, std::string* error = nullptr);
     bool set_current_package_for_file(const std::string& file_path, std::string* error = nullptr);
+    [[nodiscard]] PackageContext current_package() const;
     [[nodiscard]] std::string current_package_root() const;
     [[nodiscard]] std::string current_package_name() const;
     [[nodiscard]] static std::string package_root_for_file(const std::string& file_path);
     [[nodiscard]] static std::optional<PackageInfo>
-    package_info_for_file(const std::string& file_path, std::string* error = nullptr);
+    package_info_for_file(const std::string& file_path, std::string* error = nullptr,
+                          SharedExecutionLimits limits = {});
     [[nodiscard]] static std::optional<PackageInfo>
-    package_info_for_root(const std::string& root, std::string* error = nullptr);
+    package_info_for_root(const std::string& root, std::string* error = nullptr,
+                          SharedExecutionLimits limits = {});
 
     // ── Path resolution ───────────────────────────────────────────────────────
     /// Convert "Foo.Bar.Baz" → list of candidate filesystem paths in search dirs.
