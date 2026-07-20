@@ -67,6 +67,7 @@ class MacroRegistry
     void register_decorator(DecoratorMacro macro);
     void register_function_decorator(FunctionDecoratorMacro macro);
     void register_function_parser_dsl(FunctionParserDslMacro macro);
+    void merge_from(const MacroRegistry& source);
 
     [[nodiscard]] const ParserDslMacro* find_parser_dsl(std::string_view name) const;
     [[nodiscard]] const DecoratorMacro* find_decorator(std::string_view name) const;
@@ -80,6 +81,12 @@ class MacroRegistry
     std::unordered_map<std::string, DecoratorMacro> _decorators;
     std::unordered_map<std::string, FunctionDecoratorMacro> _function_decorators;
     std::unordered_map<std::string, FunctionParserDslMacro> _function_parser_dsls;
+};
+
+struct ExpandedProgram
+{
+    ast::NodePtr program;
+    MacroRegistry exported_macros;
 };
 
 struct TokenCheckpoint
@@ -159,5 +166,10 @@ void expand_standard_dsl_blocks(ast::Node& node, DiagnosticEngine& diag);
 /// Source macro definitions are collected before expansion and removed from top-level execution.
 void expand_program_macros(ast::Node& node, DiagnosticEngine& diag,
                            ModuleRegistry* module_registry = nullptr);
+
+[[nodiscard]] ExpandedProgram expand_program_macros_once(ast::NodePtr program,
+                                                         DiagnosticEngine& diag,
+                                                         const MacroRegistry& imported,
+                                                         std::string_view module_path);
 
 } // namespace elysc

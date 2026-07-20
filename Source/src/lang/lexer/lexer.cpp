@@ -1,5 +1,7 @@
 #include "lexer.hpp"
 
+#include "util/checked_integer.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -208,13 +210,12 @@ char Lexer::lookahead(size_t n) const noexcept
 
 bool Lexer::match(std::string_view target) const noexcept
 {
-    return std::ranges::all_of(
-        target | std::views::enumerate,
-        [this](auto const& pair)
-        {
-            auto const [idx, c] = pair;
-            return this->lookahead(idx) == c;
-        });
+    return std::ranges::all_of(target | std::views::enumerate,
+                               [this](auto const& pair)
+                               {
+                                   auto const [idx, c] = pair;
+                                   return this->lookahead(static_cast<size_t>(idx)) == c;
+                               });
 }
 
 char Lexer::advance(size_t n) noexcept
@@ -238,7 +239,7 @@ Token Lexer::make(TokenKind k, size_t start) const noexcept
     uint16_t len = static_cast<uint16_t>(std::min<size_t>(_pos - start, 0xFFFFu));
     Token t;
     t.kind = k;
-    t.span = _sm.make_span(start, len);
+    t.span = _sm.make_span(static_cast<uint32_t>(start), len);
     return t;
 }
 
@@ -265,7 +266,8 @@ Token Lexer::make_float(size_t start, double v) const noexcept
 
 Token Lexer::error_tok(size_t start, std::string msg)
 {
-    _diag.error(_sm.make_span(start, static_cast<uint16_t>(_pos - start)), msg);
+    _diag.error(_sm.make_span(static_cast<uint32_t>(start), static_cast<uint16_t>(_pos - start)),
+                msg);
     return make_str(TokenKind::Error, start, std::move(msg));
 }
 
@@ -332,7 +334,17 @@ Token Lexer::read_number()
         {
             char ch = advance();
             int digit = std::isdigit(ch) ? ch - '0' : std::tolower(ch) - 'a' + 10;
-            value = value * 16 + digit;
+            auto multiplied = checked_multiply(value, 16);
+            auto added = multiplied ? checked_add(*multiplied, digit) : std::nullopt;
+            if (!added)
+            {
+                while (!at_end() && match(isxdigit))
+                {
+                    advance();
+                }
+                return error_tok(start, "integer literal overflow");
+            }
+            value = *added;
         }
         return make_int(start, value);
     }
@@ -348,7 +360,18 @@ Token Lexer::read_number()
         int64_t value = 0;
         while (!at_end() && match(isbdigit))
         {
-            value = value * 2 + (advance() - '0');
+            int digit = advance() - '0';
+            auto multiplied = checked_multiply(value, 2);
+            auto added = multiplied ? checked_add(*multiplied, digit) : std::nullopt;
+            if (!added)
+            {
+                while (!at_end() && match(isbdigit))
+                {
+                    advance();
+                }
+                return error_tok(start, "integer literal overflow");
+            }
+            value = *added;
         }
         return make_int(start, value);
     }
@@ -361,7 +384,7 @@ Token Lexer::read_number()
 
     bool is_float = false;
     // Check for fractional part: '.' followed by a digit (not '..' range)
-    if (current() == '.' && match(isdigit) )
+    if (current() == '.' && match(isdigit, 1))
     {
         is_float = true;
         advance(); // consume '.'
@@ -1011,14 +1034,13 @@ Token Lexer::next()
                 _pos = saved_pos;
                 return token_kind_has(token.kind, annotation);
             };
-            bool suppress = next_is_kw("else") || next_is_kw("catch") ||
-                            next_token_has(TKA_Binary);
+            bool suppress = next_is_kw("else") || next_is_kw("catch") || next_token_has(TKA_Binary);
             _prev_triggers_semi = false;
             if (!suppress)
             {
                 Token semi;
                 semi.kind = TokenKind::Semicolon;
-                semi.span = _sm.make_span(ws_start, 0);
+                semi.span = _sm.make_span(static_cast<uint32_t>(ws_start), 0);
                 return semi;
             }
         }
@@ -1033,7 +1055,7 @@ Token Lexer::next()
             _prev_triggers_semi = false;
             Token semi;
             semi.kind = TokenKind::Semicolon;
-            semi.span = _sm.make_span(_pos, 0);
+            semi.span = _sm.make_span(static_cast<uint32_t>(_pos), 0);
             return semi;
         }
         return make(TokenKind::Eof, _pos);

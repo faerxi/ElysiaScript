@@ -697,6 +697,10 @@ Dictionary literals use square brackets:
 
 Dictionaries are unordered. Keys must implement `Hashable`. Dictionaries implement `Queryable`, yielding `(.key K, .value V)` named tuples.
 
+### 8.10 Runtime collection values
+
+Lists, named tuples, dictionaries, struct fields, and enum payload fields are value-semantics containers. Copying a value, passing it as an argument, or reading it from an environment is cheap and shares immutable storage. The first write to a shared container detaches it with copy-on-write, so later mutation through one binding does not alter earlier copies. Explicit language-level clone operations perform a bounded deep clone and are subject to the active collection and recursion budgets.
+
 ---
 
 ## 9. Structs

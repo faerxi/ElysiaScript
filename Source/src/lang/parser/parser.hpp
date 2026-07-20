@@ -3,7 +3,9 @@
 #include "diag/diagnostic.hpp"
 #include "lang/ast/node.hpp"
 #include "lang/lexer/lexer.hpp"
+#include "runtime/execution_limits.hpp"
 
+#include <memory>
 #include <vector>
 
 namespace elysc
@@ -18,7 +20,8 @@ namespace elysc
 class Parser
 {
   public:
-    Parser(Lexer& lexer, DiagnosticEngine& diag);
+    Parser(Lexer& lexer, DiagnosticEngine& diag,
+           SharedExecutionLimits limits = default_execution_limits());
 
     /// Parse a complete program (all top-level declarations).
     [[nodiscard]] ast::NodePtr parse_program();
@@ -33,6 +36,25 @@ class Parser
     [[nodiscard]] ast::NodePtr parse_pattern();
 
   private:
+    struct AstLimitExceeded
+    {
+    };
+    struct ParseContext
+    {
+        explicit ParseContext(SharedExecutionLimits requested_limits)
+            : limits(requested_limits ? std::move(requested_limits) : default_execution_limits())
+        {
+        }
+
+        SharedExecutionLimits limits;
+        std::size_t ast_nodes{0};
+        std::size_t recursion_depth{0};
+        bool ast_limit_reported{false};
+        bool recursion_limit_reported{false};
+    };
+
+    Parser(Lexer& lexer, DiagnosticEngine& diag, std::shared_ptr<ParseContext> context);
+
     // ── Token management ─────────────────────────────────────────────────────
     const Token& cur() const noexcept;
     const Token& peek() noexcept; ///< one ahead
@@ -115,9 +137,25 @@ class Parser
     [[nodiscard]] std::string parse_member_name();
     [[nodiscard]] std::string parse_qualified_identifier();
     [[nodiscard]] std::string dsl_token_text(const Token& token) const;
+    template <typename T> [[nodiscard]] ast::NodePtr make_node(SourceSpan span, T data)
+    {
+        if (_context->ast_nodes >= _limits->ast_nodes)
+        {
+            if (!_context->ast_limit_reported)
+            {
+                _context->ast_limit_reported = true;
+                _diag.error(span, "AST node limit exceeded");
+            }
+            throw AstLimitExceeded{};
+        }
+        ++_context->ast_nodes;
+        return ast::make_node(span, std::move(data));
+    }
 
     Lexer& _lexer;
     DiagnosticEngine& _diag;
+    std::shared_ptr<ParseContext> _context;
+    SharedExecutionLimits _limits;
     Token _cur;
     bool _at_eof{false};
     bool _suppress_trailing_closure{false};

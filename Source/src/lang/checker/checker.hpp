@@ -3,6 +3,7 @@
 #include "diag/diagnostic.hpp"
 #include "lang/ast/node.hpp"
 #include "lang/types/type_info.hpp"
+#include "runtime/execution_limits.hpp"
 
 #include <map>
 #include <memory>
@@ -16,6 +17,8 @@ namespace elysc
 {
 
 class ModuleRegistry;
+class ModuleLoader;
+class IntrinsicRegistry;
 
 // ── Scoped type environment ───────────────────────────────────────────────────
 class TypeEnv : public std::enable_shared_from_this<TypeEnv>
@@ -68,12 +71,15 @@ class TypeEnv : public std::enable_shared_from_this<TypeEnv>
 class TypeChecker
 {
   public:
-    explicit TypeChecker(DiagnosticEngine& diag);
+    explicit TypeChecker(DiagnosticEngine& diag,
+                         SharedExecutionLimits limits = default_execution_limits());
 
     void set_module_registry(ModuleRegistry* reg);
+    void set_module_loader(ModuleLoader* loader) noexcept { _module_loader = loader; }
 
     /// Walk `program` and check types.  Returns true if no type errors.
     [[nodiscard]] bool check(const ast::NodePtr& program);
+    [[nodiscard]] bool check_expanded(const ast::NodePtr& program);
 
     /// Infer the type of a single expression (used by tests).
     [[nodiscard]] TypeInfo infer_expr(const ast::NodePtr& node);
@@ -82,12 +88,20 @@ class TypeChecker
     [[nodiscard]] std::shared_ptr<TypeEnv> checked_env() const { return _checked_env; }
 
   private:
+    void install_intrinsic_prelude(const IntrinsicRegistry& intrinsics);
+
     // ── Generic struct instantiation / type aliases (Docs/LANGUAGE_TYPE.md §9) ────
     /// A registered generic struct definition: `let Pair = struct <forall T, forall U> (...)`.
     struct GenericStructDef
     {
+        struct Field
+        {
+            std::string name;
+            ast::NodePtr type_annot;
+        };
+
         std::vector<std::string> param_names;
-        const std::vector<ast::StructField>* fields{nullptr};
+        std::vector<Field> fields;
         std::weak_ptr<TypeEnv> scope;
     };
 
@@ -288,12 +302,17 @@ class TypeChecker
     [[nodiscard]] bool union_contains(const TypeInfo& union_ty, const TypeInfo& ty) const;
 
     DiagnosticEngine& _diag;
+    SharedExecutionLimits _limits;
+    std::size_t _recursion_depth{0};
+    bool _recursion_limit_reported{false};
     std::shared_ptr<TypeEnv> _global;
     std::shared_ptr<TypeEnv> _checked_env;
     ModuleRegistry* _module_reg{nullptr};
+    ModuleLoader* _module_loader{nullptr};
     TypeInfo _current_return; ///< Return type of enclosing function
     TypeInfo _pending_error;  ///< Errors propagated by plain `try`
     bool _in_function{false}; ///< True while checking a function body
+    bool _in_intrinsic_annotation{false};
     bool _in_pack_broadcast{false};
     bool _pack_broadcast_used_pack{false};
     uint64_t _typevar_counter{0};
@@ -309,7 +328,8 @@ class TypeChecker
     std::vector<TypeVarRelation> _typevar_relations;
     std::vector<WhereDisjunction> _typevar_disjunctions;
     std::unordered_map<std::string, std::vector<GenericStructDef>> _generic_structs;
-    std::unordered_map<std::string, std::vector<std::pair<std::string, TypeInfo>>> _enum_case_payload_types;
+    std::unordered_map<std::string, std::vector<std::pair<std::string, TypeInfo>>>
+        _enum_case_payload_types;
     /// Trait conformance (Docs/LANGUAGE.md §10.4): required method names per trait,
     /// provided method names per type (from `extend`), and the resulting
     /// type→implemented-traits registry consulted by `type_implements_trait`.

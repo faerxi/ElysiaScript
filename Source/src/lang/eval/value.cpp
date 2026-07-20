@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstdlib>
 #include <sstream>
+#include <unordered_set>
 
 namespace elysc
 {
@@ -139,10 +139,9 @@ Value Value::deep_clone() const
             auto error = payload_as<ErrorVal>();
             if (error)
             {
-                out._payload = std::make_shared<ErrorVal>(
-                    ErrorVal{error->type_name,
-                             error->inner ? std::make_shared<Value>(error->inner->deep_clone())
-                                          : nullptr});
+                out._payload = std::make_shared<ErrorVal>(ErrorVal{
+                    error->type_name,
+                    error->inner ? std::make_shared<Value>(error->inner->deep_clone()) : nullptr});
             }
             break;
         }
@@ -155,8 +154,9 @@ Value Value::deep_clone() const
             if (some_val)
             {
                 SomeVal some;
-                some.inner =
-                    some_val->inner ? std::make_shared<Value>(some_val->inner->deep_clone()) : nullptr;
+                some.inner = some_val->inner
+                                 ? std::make_shared<Value>(some_val->inner->deep_clone())
+                                 : nullptr;
                 some.vtable = some_val->vtable;
                 out._payload = std::make_shared<SomeVal>(std::move(some));
             }
@@ -170,6 +170,239 @@ Value Value::deep_clone() const
             break;
     }
     return out;
+}
+
+std::expected<Value, std::string> Value::clone_bounded(SharedExecutionLimits limits) const
+{
+    struct CloneContext
+    {
+        SharedExecutionLimits limits;
+        std::size_t depth{0};
+        std::size_t elements{0};
+        std::unordered_set<const void*> active;
+    };
+    struct CloneScope
+    {
+        CloneContext& context;
+        const void* identity{};
+        std::size_t element_count{};
+        bool entered{false};
+
+        CloneScope(CloneContext& clone_context, const void* heap_identity,
+                   std::size_t current_elements)
+            : context(clone_context), identity(heap_identity), element_count(current_elements)
+        {
+            if (context.depth >= context.limits->evaluator_recursion ||
+                element_count > context.limits->collection_elements - context.elements ||
+                (identity && context.active.contains(identity)))
+            {
+                return;
+            }
+            ++context.depth;
+            context.elements += element_count;
+            if (identity)
+            {
+                context.active.insert(identity);
+            }
+            entered = true;
+        }
+
+        ~CloneScope()
+        {
+            if (!entered)
+            {
+                return;
+            }
+            if (identity)
+            {
+                context.active.erase(identity);
+            }
+            --context.depth;
+        }
+
+        CloneScope(const CloneScope&) = delete;
+        CloneScope& operator=(const CloneScope&) = delete;
+        [[nodiscard]] explicit operator bool() const noexcept { return entered; }
+    };
+
+    CloneContext context{.limits = limits ? std::move(limits) : default_execution_limits(),
+                         .depth = 0,
+                         .elements = 0,
+                         .active = {}};
+    auto clone = [&context](this auto&& self,
+                            const Value& source) -> std::expected<Value, std::string>
+    {
+        constexpr std::string_view limit_error{"clone limit exceeded"};
+        switch (source.kind())
+        {
+            case ValueKind::Nil:
+                return Value::nil();
+            case ValueKind::Bool:
+                return Value::from_bool(source.as_bool());
+            case ValueKind::Int:
+                return Value::from_int(source.as_int());
+            case ValueKind::Float:
+                return Value::from_float(source.as_float());
+            case ValueKind::Char:
+                return Value::from_char(source.as_char());
+            case ValueKind::String:
+                return Value::from_string(source.as_string());
+            case ValueKind::Path:
+                return Value::from_path(source.as_string());
+            case ValueKind::Range:
+                return Value::from_range(source.as_range());
+            case ValueKind::Closure:
+            case ValueKind::StructType:
+            case ValueKind::Ast:
+            case ValueKind::Ref:
+            case ValueKind::Async:
+                return source;
+            case ValueKind::List:
+            {
+                const auto& list = source.as_list();
+                CloneScope scope{context, list.data(), list.size()};
+                if (!scope)
+                {
+                    return std::unexpected(std::string{limit_error});
+                }
+                std::vector<Value> cloned;
+                cloned.reserve(list.size());
+                for (const auto& element : list)
+                {
+                    auto item = self(element);
+                    if (!item)
+                    {
+                        return item;
+                    }
+                    cloned.push_back(std::move(*item));
+                }
+                return Value::from_list(std::move(cloned));
+            }
+            case ValueKind::NamedTuple:
+            {
+                const auto& tuple = source.as_named_tuple();
+                CloneScope scope{context, &tuple, tuple.size()};
+                if (!scope)
+                {
+                    return std::unexpected(std::string{limit_error});
+                }
+                std::map<std::string, Value> cloned;
+                for (const auto& [name, value] : tuple)
+                {
+                    auto item = self(value);
+                    if (!item)
+                    {
+                        return item;
+                    }
+                    cloned.emplace(name, std::move(*item));
+                }
+                return Value::from_named_tuple(std::move(cloned));
+            }
+            case ValueKind::Dict:
+            {
+                const auto& dict = source.as_dict();
+                CloneScope scope{context, dict.data(), dict.size()};
+                if (!scope)
+                {
+                    return std::unexpected(std::string{limit_error});
+                }
+                std::vector<std::pair<Value, Value>> cloned;
+                cloned.reserve(dict.size());
+                for (const auto& [key, value] : dict)
+                {
+                    auto cloned_key = self(key);
+                    auto cloned_value = self(value);
+                    if (!cloned_key || !cloned_value)
+                    {
+                        return std::unexpected(std::string{limit_error});
+                    }
+                    cloned.push_back({std::move(*cloned_key), std::move(*cloned_value)});
+                }
+                return Value::from_dict(std::move(cloned));
+            }
+            case ValueKind::StructInstance:
+            {
+                const auto& instance = source.as_struct_instance();
+                std::map<std::string, Value> fields;
+                const auto field_count = instance.fields ? instance.fields->size() : 0U;
+                CloneScope scope{context, instance.fields.get(), field_count};
+                if (!scope)
+                {
+                    return std::unexpected(std::string{limit_error});
+                }
+                if (instance.fields)
+                {
+                    for (const auto& [name, value] : *instance.fields)
+                    {
+                        auto item = self(value);
+                        if (!item)
+                        {
+                            return item;
+                        }
+                        fields.emplace(name, std::move(*item));
+                    }
+                }
+                return Value::from_struct_instance(StructInstanceVal{
+                    instance.type_name,
+                    std::make_shared<std::map<std::string, Value>>(std::move(fields))});
+            }
+            case ValueKind::Enum:
+            {
+                const auto& enum_value = source.as_enum();
+                std::map<std::string, Value> fields;
+                const auto field_count = enum_value.fields ? enum_value.fields->size() : 0U;
+                CloneScope scope{context, enum_value.fields.get(), field_count};
+                if (!scope)
+                {
+                    return std::unexpected(std::string{limit_error});
+                }
+                if (enum_value.fields)
+                {
+                    for (const auto& [name, value] : *enum_value.fields)
+                    {
+                        auto item = self(value);
+                        if (!item)
+                        {
+                            return item;
+                        }
+                        fields.emplace(name, std::move(*item));
+                    }
+                }
+                return Value::from_enum(
+                    EnumVal{enum_value.enum_name, enum_value.case_name,
+                            std::make_shared<std::map<std::string, Value>>(std::move(fields))});
+            }
+            case ValueKind::Error:
+            {
+                const auto& error = source.as_error();
+                auto inner = error.inner ? self(*error.inner)
+                                         : std::expected<Value, std::string>{Value::nil()};
+                if (!inner)
+                {
+                    return inner;
+                }
+                return Value::from_error(error.type_name, std::move(*inner));
+            }
+            case ValueKind::Some:
+            {
+                const auto& some = source.as_some();
+                SomeVal clone_some;
+                clone_some.vtable = some.vtable;
+                if (some.inner)
+                {
+                    auto inner = self(*some.inner);
+                    if (!inner)
+                    {
+                        return inner;
+                    }
+                    clone_some.inner = std::make_shared<Value>(std::move(*inner));
+                }
+                return Value::from_some(std::move(clone_some));
+            }
+        }
+        return std::unexpected(std::string{limit_error});
+    };
+    return clone(*this);
 }
 
 AsyncTaskHandle::~AsyncTaskHandle()
@@ -263,19 +496,6 @@ Value Value::from_string(std::string v)
 
 Value Value::from_path(std::string v)
 {
-    if ((v == "~" || v.starts_with("~/")) && std::getenv("HOME"))
-    {
-        std::string expanded = std::getenv("HOME");
-        if (v.size() > 1)
-        {
-            if (!expanded.empty() && expanded.back() == '/')
-            {
-                expanded.pop_back();
-            }
-            expanded += v.substr(1);
-        }
-        v = std::move(expanded);
-    }
     Value val;
     val._kind = ValueKind::Path;
     val._payload = std::make_shared<std::string>(std::move(v));
@@ -635,8 +855,7 @@ std::string Value::to_display() const
         case ValueKind::Closure:
         {
             auto closure = payload_as<ClosureVal>();
-            return "<func" + (closure && !closure->name.empty() ? " " + closure->name : "") +
-                   ">";
+            return "<func" + (closure && !closure->name.empty() ? " " + closure->name : "") + ">";
         }
         case ValueKind::StructType:
         {
@@ -721,7 +940,7 @@ std::string Value::to_debug() const
 }
 
 // ── Equality ──────────────────────────────────────────────────────────────────
-bool Value::operator ==(Value const& o) const noexcept
+bool Value::operator==(Value const& o) const noexcept
 {
     if (_kind != o._kind)
     {
@@ -771,7 +990,8 @@ bool Value::operator ==(Value const& o) const noexcept
         {
             auto lhs = payload_as<EnumVal>();
             auto rhs = o.payload_as<EnumVal>();
-            return lhs && rhs && lhs->enum_name == rhs->enum_name && lhs->case_name == rhs->case_name &&
+            return lhs && rhs && lhs->enum_name == rhs->enum_name &&
+                   lhs->case_name == rhs->case_name &&
                    ((lhs->fields && rhs->fields) ? *lhs->fields == *rhs->fields
                                                  : lhs->fields == rhs->fields);
         }
@@ -787,7 +1007,7 @@ bool Value::operator ==(Value const& o) const noexcept
     }
 }
 
-std::partial_ordering Value::operator <=>(Value const& o) const noexcept
+std::partial_ordering Value::operator<=>(Value const& o) const noexcept
 {
     if (_kind == ValueKind::Int && o._kind == ValueKind::Int)
     {

@@ -2061,6 +2061,49 @@ void MacroRegistry::register_function_parser_dsl(FunctionParserDslMacro macro)
     _function_parser_dsls[macro.name] = std::move(macro);
 }
 
+void MacroRegistry::merge_from(const MacroRegistry& source)
+{
+    for (const auto& [name, macro] : source._parser_dsls)
+    {
+        ParserDslMacro clone;
+        clone.name = macro.name;
+        clone.context = macro.context;
+        clone.capture = macro.capture;
+        clone.grammar = macro.grammar;
+        clone.emit_input_template = macro.emit_input_template;
+        clone.emit_steps = macro.emit_steps;
+        clone.emit_template = macro.emit_template;
+        clone.emit_without_capture = macro.emit_without_capture;
+        clone.emit_fallback_template = macro.emit_fallback_template;
+        clone.definition_helpers = clone_node_vector(macro.definition_helpers);
+        clone.definition_helper_names = macro.definition_helper_names;
+        _parser_dsls[name] = std::move(clone);
+    }
+    for (const auto& [name, macro] : source._decorators)
+    {
+        _decorators[name] = macro;
+    }
+    for (const auto& [name, macro] : source._function_decorators)
+    {
+        FunctionDecoratorMacro clone;
+        clone.name = macro.name;
+        clone.function = ast::clone_node(macro.function);
+        clone.definition_helpers = clone_node_vector(macro.definition_helpers);
+        clone.definition_helper_names = macro.definition_helper_names;
+        _function_decorators[name] = std::move(clone);
+    }
+    for (const auto& [name, macro] : source._function_parser_dsls)
+    {
+        FunctionParserDslMacro clone;
+        clone.name = macro.name;
+        clone.context = macro.context;
+        clone.function = ast::clone_node(macro.function);
+        clone.definition_helpers = clone_node_vector(macro.definition_helpers);
+        clone.definition_helper_names = macro.definition_helper_names;
+        _function_parser_dsls[name] = std::move(clone);
+    }
+}
+
 const ParserDslMacro* MacroRegistry::find_parser_dsl(std::string_view name) const
 {
     auto found = _parser_dsls.find(std::string{name});
@@ -2118,6 +2161,37 @@ void expand_program_macros(ast::Node& node, DiagnosticEngine& diag, ModuleRegist
     collect_source_macros(node, registry);
     remove_top_level_source_macro_definitions(node);
     expand_macros(node, diag, registry);
+}
+
+ExpandedProgram expand_program_macros_once(ast::NodePtr program, DiagnosticEngine& diag,
+                                           const MacroRegistry& imported,
+                                           std::string_view module_path)
+{
+    ExpandedProgram result{std::move(program), {}};
+    if (!result.program)
+    {
+        return result;
+    }
+
+    expand_use_expression_aliases(*result.program, diag);
+    if (diag.has_errors())
+    {
+        return result;
+    }
+    auto active = load_standard_macro_registry(diag);
+    if (diag.has_errors())
+    {
+        return result;
+    }
+    active.merge_from(imported);
+
+    auto helpers = collect_definition_helpers(*result.program, module_path);
+    collect_exported_source_macros(*result.program, result.exported_macros, &helpers);
+    active.merge_from(result.exported_macros);
+    collect_source_macros(*result.program, active, &helpers);
+    remove_top_level_source_macro_definitions(*result.program);
+    expand_macros(*result.program, diag, active);
+    return result;
 }
 
 } // namespace elysc

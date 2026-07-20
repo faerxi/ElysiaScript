@@ -1,16 +1,27 @@
 #include "diag/diagnostic.hpp"
 #include "diag/source_manager.hpp"
+#include "driver/runner.hpp"
 #include "lang/eval/builtins.hpp"
 #include "lang/eval/evaluator.hpp"
 #include "lang/lexer/lexer.hpp"
 #include "lang/meta/dsl_expander.hpp"
 #include "lang/module/module_registry.hpp"
+#include "lang/module/module_runtime.hpp"
 #include "lang/parser/parser.hpp"
+#include "support/temp_directory.hpp"
+#include "support/temp_module_graph.hpp"
 
+#include <array>
+#include <barrier>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <gtest/gtest.h>
+#include <limits>
+#include <ranges>
+#include <thread>
 #include <variant>
 
 using namespace elysc;
@@ -24,6 +35,21 @@ struct EvalHarness
     Evaluator evaluator;
 
     explicit EvalHarness(std::string_view src) : sm{std::string{src}}, evaluator{diag} {}
+    EvalHarness(std::string_view src, std::shared_ptr<HostSession> host)
+        : sm{std::string{src}}, evaluator{diag, std::move(host)}
+    {
+    }
+    EvalHarness(std::string_view src, std::shared_ptr<HostSession> host,
+                SharedExecutionLimits limits)
+        : sm{std::string{src}, "<input>", limits}, diag{limits},
+          evaluator{diag, std::move(host), std::move(limits)}
+    {
+    }
+    EvalHarness(std::string_view src, SharedExecutionLimits limits)
+        : sm{std::string{src}, "<input>", limits}, diag{limits},
+          evaluator{diag, {}, std::move(limits)}
+    {
+    }
 
     EvalResult run()
     {
@@ -41,6 +67,31 @@ static Value eval_ok(std::string_view src)
     EXPECT_FALSE(h.diag.has_errors()) << "unexpected errors";
     EXPECT_TRUE(r.has_value()) << "unexpected signal";
     return r.value_or(Value::nil());
+}
+
+static Value eval_ok_with_host(std::string_view src, const std::shared_ptr<HostSession>& host)
+{
+    EvalHarness h{src, host};
+    auto r = h.run();
+    EXPECT_FALSE(h.diag.has_errors()) << "unexpected errors";
+    EXPECT_TRUE(r.has_value()) << "unexpected signal";
+    return r.value_or(Value::nil());
+}
+
+static Value eval_ok_with_limits(std::string_view src, SharedExecutionLimits limits)
+{
+    EvalHarness h{src, std::move(limits)};
+    auto r = h.run();
+    EXPECT_FALSE(h.diag.has_errors()) << "unexpected errors";
+    EXPECT_TRUE(r.has_value()) << "unexpected signal";
+    return r.value_or(Value::nil());
+}
+
+static bool eval_runtime_error_with_limits(std::string_view src, SharedExecutionLimits limits)
+{
+    EvalHarness h{src, std::move(limits)};
+    auto r = h.run();
+    return !r && std::holds_alternative<RuntimeError>(r.error());
 }
 
 static bool eval_throws(std::string_view src)
@@ -72,7 +123,7 @@ TEST(Eval, RegisterBuiltinsWritesEnvironment)
     auto env = Environment::make_root();
     env->define_value_entity("probe", Value::nil());
     EXPECT_TRUE(env->lookup("probe").has_value());
-    register_builtins(*env, evaluator);
+    register_builtins(*env, evaluator.weak_token());
     EXPECT_TRUE(env->lookup("print").has_value());
     EXPECT_TRUE(env->lookup("count").has_value());
     EXPECT_TRUE(env->lookup("map").has_value());
@@ -186,49 +237,35 @@ static Value eval_with_module_source(std::string_view module_src, std::string_vi
 
 static Value eval_with_module_file_metadata(std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    test::TempModuleGraph files{"eval_import_file"};
+    files.write("App.Core", module_src);
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
     registry.register_module_exports("App.Core", {"x"});
 
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_TRUE(main_result.has_value());
     return main_result.value_or(Value::nil());
 }
 
 static Value eval_with_macro_module_file(std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_macro_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"eval_macro_import_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << "package App\n";
     }
-    {
-        std::ofstream out{root / "App" / "Macros.ely"};
-        out << module_src;
-    }
+    files.write("App.Macros", module_src);
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
 
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_TRUE(main_result.has_value());
     return main_result.value_or(Value::nil());
 }
@@ -237,26 +274,19 @@ static std::string eval_error_with_macro_package_manifest_module_file(std::strin
                                                                       std::string_view module_src,
                                                                       std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_macro_package_manifest_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"eval_macro_package_manifest_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << manifest_src;
     }
-    {
-        std::ofstream out{root / "App" / "Macros.ely"};
-        out << module_src;
-    }
+    files.write("App.Macros", module_src);
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
 
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_FALSE(main_result.has_value());
     if (main_result.has_value())
     {
@@ -273,22 +303,15 @@ static std::string eval_error_with_macro_package_manifest_module_file(std::strin
 static std::string eval_runtime_error_with_module_file(std::string_view module_src,
                                                        std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_import_file_error_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    test::TempModuleGraph files{"eval_import_file_error"};
+    files.write("App.Core", module_src);
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
 
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_FALSE(main_result.has_value());
     if (main_result.has_value())
     {
@@ -303,27 +326,20 @@ static std::string eval_runtime_error_with_module_file(std::string_view module_s
 
 static Value eval_with_package_module_file(std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_package_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"eval_package_import_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << "package App\nversion \"0.1.0\"\n";
     }
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    files.write("App.Core", module_src);
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
-    registry.set_current_package_root(root.string());
+    registry.add_search_path(files.root().string());
+    registry.set_current_package_root(files.root().string());
 
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_TRUE(main_result.has_value());
     return main_result.value_or(Value::nil());
 }
@@ -332,8 +348,8 @@ static std::string eval_runtime_error_with_cross_package_module_file(std::string
                                                                      std::string_view main_src)
 {
     namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_cross_package_import_file_test";
-    fs::remove_all(root);
+    test::TempModuleGraph files{"eval_cross_package_import_file"};
+    auto root = files.root();
     fs::create_directories(root / "pkg_main");
     fs::create_directories(root / "pkg_lib" / "App");
     {
@@ -356,7 +372,6 @@ static std::string eval_runtime_error_with_cross_package_module_file(std::string
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_FALSE(main_result.has_value());
     if (main_result.has_value())
     {
@@ -372,27 +387,20 @@ static std::string eval_runtime_error_with_cross_package_module_file(std::string
 static std::string eval_runtime_error_with_package_manifest_module_file(
     std::string_view manifest_src, std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_eval_package_manifest_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"eval_package_manifest_import_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << manifest_src;
     }
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    files.write("App.Core", module_src);
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
-    registry.set_current_package_root(root.string());
+    registry.add_search_path(files.root().string());
+    registry.set_current_package_root(files.root().string());
 
     EvalHarness main_h{main_src};
     main_h.evaluator.set_module_registry(&registry);
     auto main_result = main_h.run();
-    fs::remove_all(root);
     EXPECT_FALSE(main_result.has_value());
     if (main_result.has_value())
     {
@@ -536,6 +544,644 @@ TEST(Eval, ImportSymbolAliasConflictsWithBindingRuntimeError)
 {
     EXPECT_EQ(eval_runtime_error_with_core_export("let y = 1; import App.Core.x as y"),
               "import conflicts with existing binding 'y'");
+}
+
+TEST(Eval, ModuleRegistryEnforcesTwoPhaseStates)
+{
+    ModuleRegistry registry;
+    EXPECT_EQ(registry.state("A"), ModuleState::Absent);
+    ASSERT_TRUE(registry.begin_compile("A"));
+    EXPECT_EQ(registry.state("A"), ModuleState::Compiling);
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "A";
+    ASSERT_TRUE(registry.complete_compile("A", compiled));
+    EXPECT_EQ(registry.state("A"), ModuleState::Compiled);
+    EXPECT_EQ(registry.runtime_artifact("A"), nullptr);
+    EXPECT_EQ(registry.environment_artifact("A"), nullptr);
+    ASSERT_TRUE(registry.begin_instantiate("A"));
+    EXPECT_FALSE(registry.complete_instantiate("A", nullptr, nullptr, {}, {}, {}, {}));
+    EXPECT_EQ(registry.state("A"), ModuleState::Instantiating);
+    registry.fail("A", "test failure");
+    EXPECT_EQ(registry.state("A"), ModuleState::Failed);
+}
+
+TEST(Eval, HigherOrderBuiltinReturnsRuntimeErrorAfterRuntimeExpires)
+{
+    auto runtime = ModuleRuntime::create_detached("A");
+    auto map = runtime->environment()->lookup("map");
+    ASSERT_TRUE(map.has_value());
+    ASSERT_EQ(map->kind(), ValueKind::Closure);
+    runtime->close();
+    runtime.reset();
+
+    ClosureVal identity;
+    identity.name = "identity";
+    identity.native = [](std::vector<Value> args)
+    {
+        return std::make_unique<NativeCallResult>(
+            NativeCallResult::value(args.empty() ? Value::nil() : std::move(args.front())));
+    };
+    auto result = map->as_closure().native(
+        {Value::from_list({Value::from_int(1)}), Value::from_closure(std::move(identity))});
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->kind(), NativeCallResult::Kind::RuntimeError);
+}
+
+TEST(Eval, ModuleRuntimeCloseWaitsForActiveCall)
+{
+    auto runtime = ModuleRuntime::create_detached("A");
+    auto token = runtime->weak_token().lock();
+    ASSERT_NE(token, nullptr);
+    auto active = token->try_acquire();
+    ASSERT_TRUE(active);
+
+    auto closing = std::async(std::launch::async, [runtime] { runtime->close(); });
+    EXPECT_EQ(closing.wait_for(std::chrono::milliseconds{20}), std::future_status::timeout);
+    active = ActiveRuntimeCall{};
+    EXPECT_EQ(closing.wait_for(std::chrono::seconds{2}), std::future_status::ready);
+    EXPECT_EQ(runtime->state(), ModuleRuntimeState::Closed);
+}
+
+TEST(Eval, ModuleRuntimeCloseDrainsAsyncBeforeDestroyingOwnedState)
+{
+    auto runtime = ModuleRuntime::create_detached("A");
+    SourceManager manager{R"(
+        let fetch = func (.id Int) -> async Int { id + 1 }
+        let ids = (1, 2, 3)
+        *(fetch(ids))
+    )"};
+    DiagnosticEngine diag;
+    Lexer lexer{manager, diag};
+    Parser parser{lexer, diag};
+    auto program = parser.parse_program();
+    ASSERT_FALSE(diag.has_errors());
+    ASSERT_NE(program, nullptr);
+    auto launched = runtime->evaluator()->eval_program(std::move(program));
+    ASSERT_TRUE(launched.has_value());
+
+    runtime->close();
+    EXPECT_EQ(runtime->state(), ModuleRuntimeState::Closed);
+}
+
+TEST(Eval, RuntimeCloseExpiresRecursiveFunctionEnvironmentCycle)
+{
+    std::weak_ptr<Environment> root;
+    {
+        auto runtime = ModuleRuntime::create_detached("<recursive-function-cycle>");
+        root = runtime->environment();
+        SourceManager manager{R"(
+            let factorial = func (.n Int) -> Int {
+                if n <= 1 { 1 } else { n * factorial(n - 1) }
+            }
+            factorial(4)
+        )"};
+        DiagnosticEngine diag;
+        Lexer lexer{manager, diag};
+        Parser parser{lexer, diag};
+        auto program = parser.parse_program();
+        ASSERT_FALSE(diag.has_errors());
+        ASSERT_TRUE(runtime->evaluator()->eval_program(std::move(program)).has_value());
+        runtime->close();
+    }
+    EXPECT_TRUE(root.expired());
+}
+
+TEST(Eval, RuntimeCloseExpiresNestedRecursiveClosureEnvironmentCycle)
+{
+    std::weak_ptr<Environment> root;
+    {
+        auto runtime = ModuleRuntime::create_detached("<nested-recursive-closure-cycle>");
+        root = runtime->environment();
+        SourceManager manager{R"(
+            let makeCountdown = func () -> Int {
+                let countdown = func (.n Int) -> Int {
+                    if n <= 0 { 0 } else { countdown(n - 1) }
+                }
+                countdown(3)
+            }
+            makeCountdown()
+        )"};
+        DiagnosticEngine diag;
+        Lexer lexer{manager, diag};
+        Parser parser{lexer, diag};
+        auto program = parser.parse_program();
+        ASSERT_FALSE(diag.has_errors());
+        ASSERT_TRUE(runtime->evaluator()->eval_program(std::move(program)).has_value());
+        runtime->close();
+    }
+    EXPECT_TRUE(root.expired());
+}
+
+TEST(Eval, RuntimeCloseExpiresStructTypeEnvironmentCycle)
+{
+    std::weak_ptr<Environment> root;
+    {
+        auto runtime = ModuleRuntime::create_detached("<struct-type-cycle>");
+        root = runtime->environment();
+        SourceManager manager{R"(
+            let Box = struct (.value Int)
+            Box(.value 3)
+        )"};
+        DiagnosticEngine diag;
+        Lexer lexer{manager, diag};
+        Parser parser{lexer, diag};
+        auto program = parser.parse_program();
+        ASSERT_FALSE(diag.has_errors());
+        ASSERT_TRUE(runtime->evaluator()->eval_program(std::move(program)).has_value());
+        runtime->close();
+    }
+    EXPECT_TRUE(root.expired());
+}
+
+TEST(Eval, ModuleRegistryPublishesLoadedOnlyWithOwnedRuntime)
+{
+    ModuleRegistry registry;
+    ASSERT_TRUE(registry.begin_compile("A"));
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "A";
+    ASSERT_TRUE(registry.complete_compile("A", compiled));
+    ASSERT_TRUE(registry.begin_instantiate("A"));
+    auto runtime = ModuleRuntime::create_detached("A");
+    ASSERT_TRUE(
+        registry.complete_instantiate("A", runtime, runtime->environment(), {}, {}, {}, {}));
+    ASSERT_EQ(registry.state("A"), ModuleState::Loaded);
+    EXPECT_NE(registry.runtime_artifact("A"), nullptr);
+    EXPECT_NE(registry.environment_artifact("A"), nullptr);
+}
+
+TEST(Eval, ModuleRegistryArtifactsAreCopiedOwnerHandles)
+{
+    ModuleRegistry registry;
+    ASSERT_TRUE(registry.begin_compile("A"));
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "A";
+    auto expected_compiled = compiled;
+    ASSERT_TRUE(registry.complete_compile("A", std::move(compiled)));
+    EXPECT_EQ(registry.compiled_artifact("A"), expected_compiled);
+    EXPECT_EQ(registry.runtime_artifact("A"), nullptr);
+    EXPECT_EQ(registry.environment_artifact("A"), nullptr);
+
+    ASSERT_TRUE(registry.begin_instantiate("A"));
+    auto runtime = ModuleRuntime::create_detached("A");
+    auto expected_runtime = runtime;
+    auto expected_environment = runtime->environment();
+    ASSERT_TRUE(
+        registry.complete_instantiate("A", runtime, runtime->environment(), {}, {}, {}, {}));
+    EXPECT_EQ(registry.runtime_artifact("A"), expected_runtime);
+    EXPECT_EQ(registry.environment_artifact("A"), expected_environment);
+}
+
+TEST(Eval, ModuleRegistryUnloadDetachesLoadedRuntimeWithoutDroppingCompiledArtifact)
+{
+    ModuleRegistry registry;
+    ASSERT_TRUE(registry.begin_compile("A"));
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "A";
+    ASSERT_TRUE(registry.complete_compile("A", compiled));
+    ASSERT_TRUE(registry.begin_instantiate("A"));
+    auto runtime = ModuleRuntime::create_detached("A");
+    ASSERT_TRUE(
+        registry.complete_instantiate("A", runtime, runtime->environment(), {}, {}, {}, {}));
+
+    EXPECT_EQ(registry.unload("A"), runtime);
+    EXPECT_EQ(registry.state("A"), ModuleState::Compiled);
+    EXPECT_EQ(registry.compiled_artifact("A"), compiled);
+    EXPECT_EQ(registry.runtime_artifact("A"), nullptr);
+    EXPECT_EQ(registry.environment_artifact("A"), nullptr);
+}
+
+TEST(Eval, ModuleRegistryClearSessionDetachesEachRuntimeOnce)
+{
+    ModuleRegistry registry;
+    for (const auto& name : {"A", "B"})
+    {
+        ASSERT_TRUE(registry.begin_compile(name));
+        auto compiled = std::make_shared<CompiledModule>();
+        compiled->module_path = name;
+        ASSERT_TRUE(registry.complete_compile(name, compiled));
+        ASSERT_TRUE(registry.begin_instantiate(name));
+        auto runtime = ModuleRuntime::create_detached(name);
+        ASSERT_TRUE(
+            registry.complete_instantiate(name, runtime, runtime->environment(), {}, {}, {}, {}));
+    }
+
+    auto runtimes = registry.clear_session();
+    EXPECT_EQ(runtimes.size(), 2u);
+    EXPECT_EQ(registry.state("A"), ModuleState::Compiled);
+    EXPECT_EQ(registry.state("B"), ModuleState::Compiled);
+    EXPECT_EQ(registry.runtime_artifact("A"), nullptr);
+    EXPECT_EQ(registry.runtime_artifact("B"), nullptr);
+}
+
+TEST(Eval, ModuleRegistryConcurrentCompileTicketsElectOneLeaderAndShareCompletion)
+{
+    constexpr std::size_t thread_count = 8;
+    ModuleRegistry registry;
+    std::barrier start{thread_count};
+    std::array<ModuleLoadTicket, thread_count> tickets;
+    std::vector<std::jthread> workers;
+    workers.reserve(thread_count);
+    for (std::size_t index = 0; index < thread_count; ++index)
+    {
+        workers.emplace_back(
+            [&, index]
+            {
+                start.arrive_and_wait();
+                tickets[index] = registry.begin_compile_ticket("Concurrent.Compile");
+            });
+    }
+    workers.clear();
+
+    EXPECT_EQ(std::ranges::count_if(tickets, [](const auto& ticket) { return ticket.is_leader(); }),
+              1);
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "Concurrent.Compile";
+    ASSERT_TRUE(registry.complete_compile("Concurrent.Compile", compiled));
+
+    std::shared_ptr<const ModuleSnapshot> completion;
+    for (auto& ticket : tickets)
+    {
+        ASSERT_EQ(ticket.future().wait_for(std::chrono::seconds{2}), std::future_status::ready);
+        auto observed = ticket.wait();
+        ASSERT_NE(observed, nullptr);
+        EXPECT_EQ(observed->state, ModuleState::Compiled);
+        if (!completion)
+        {
+            completion = observed;
+        }
+        else
+        {
+            EXPECT_EQ(observed, completion);
+        }
+    }
+}
+
+TEST(Eval, ModuleRegistryConcurrentInstantiateTicketsElectOneLeaderAndShareCompletion)
+{
+    constexpr std::size_t thread_count = 8;
+    ModuleRegistry registry;
+    auto compile_ticket = registry.begin_compile_ticket("Concurrent.Instantiate");
+    ASSERT_TRUE(compile_ticket.is_leader());
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "Concurrent.Instantiate";
+    ASSERT_TRUE(registry.complete_compile("Concurrent.Instantiate", compiled));
+    ASSERT_EQ(compile_ticket.wait()->state, ModuleState::Compiled);
+
+    std::barrier start{thread_count};
+    std::array<ModuleLoadTicket, thread_count> tickets;
+    std::vector<std::jthread> workers;
+    workers.reserve(thread_count);
+    for (std::size_t index = 0; index < thread_count; ++index)
+    {
+        workers.emplace_back(
+            [&, index]
+            {
+                start.arrive_and_wait();
+                tickets[index] = registry.begin_instantiate_ticket("Concurrent.Instantiate");
+            });
+    }
+    workers.clear();
+
+    EXPECT_EQ(std::ranges::count_if(tickets, [](const auto& ticket) { return ticket.is_leader(); }),
+              1);
+    auto runtime = ModuleRuntime::create_detached("Concurrent.Instantiate");
+    ASSERT_TRUE(registry.complete_instantiate("Concurrent.Instantiate", runtime,
+                                              runtime->environment(), {}, {}, {}, {}));
+
+    std::shared_ptr<const ModuleSnapshot> completion;
+    for (auto& ticket : tickets)
+    {
+        ASSERT_EQ(ticket.future().wait_for(std::chrono::seconds{2}), std::future_status::ready);
+        auto observed = ticket.wait();
+        ASSERT_NE(observed, nullptr);
+        EXPECT_EQ(observed->state, ModuleState::Loaded);
+        if (!completion)
+        {
+            completion = observed;
+        }
+        else
+        {
+            EXPECT_EQ(observed, completion);
+        }
+    }
+}
+
+TEST(Eval, ModuleRegistryFailureCompletesWaitersWithoutHanging)
+{
+    ModuleRegistry registry;
+    auto leader = registry.begin_compile_ticket("Fail.Compile");
+    auto follower = registry.begin_compile_ticket("Fail.Compile");
+    ASSERT_TRUE(leader.is_leader());
+    ASSERT_FALSE(follower.is_leader());
+
+    registry.fail("Fail.Compile", "compile failed");
+    for (const auto& ticket : {leader, follower})
+    {
+        ASSERT_EQ(ticket.future().wait_for(std::chrono::seconds{2}), std::future_status::ready);
+        auto observed = ticket.wait();
+        ASSERT_NE(observed, nullptr);
+        EXPECT_EQ(observed->state, ModuleState::Failed);
+        EXPECT_EQ(observed->failure, "compile failed");
+    }
+}
+
+TEST(Eval, ModuleRegistrySnapshotCopiesImmutableMetadata)
+{
+    ModuleRegistry registry;
+    ASSERT_TRUE(registry.begin_compile("A"));
+    auto compiled = std::make_shared<CompiledModule>();
+    compiled->module_path = "A";
+    compiled->exports = {"x"};
+    compiled->internals = {"hidden"};
+    compiled->package_root = "/pkg";
+    compiled->package_name = "Pkg";
+    compiled->package_version = "1.2.3";
+    ASSERT_TRUE(registry.complete_compile("A", compiled));
+
+    auto snapshot = registry.snapshot("A");
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_EQ(snapshot->path, "A");
+    EXPECT_EQ(snapshot->state, ModuleState::Compiled);
+    EXPECT_TRUE(snapshot->exports.contains("x"));
+    EXPECT_TRUE(snapshot->internals.contains("hidden"));
+    EXPECT_EQ(snapshot->package.root, "/pkg");
+    EXPECT_EQ(snapshot->package.name, "Pkg");
+    EXPECT_EQ(snapshot->package.version, "1.2.3");
+    EXPECT_FALSE(registry.snapshot("Missing").has_value());
+
+    registry.fail("A", "failed later");
+    EXPECT_EQ(snapshot->state, ModuleState::Compiled);
+    auto failed = registry.snapshot("A");
+    ASSERT_TRUE(failed.has_value());
+    EXPECT_EQ(failed->state, ModuleState::Failed);
+    EXPECT_EQ(failed->failure, "failed later");
+}
+
+TEST(Eval, ModuleRegistryCurrentPackageReturnsAtomicContext)
+{
+    test::TempModuleGraph files{"package_context"};
+    std::ofstream{files.root() / "package.lang"} << "package App\nversion \"1.2.3\"\n";
+    ModuleRegistry registry;
+    ASSERT_TRUE(registry.set_current_package_root(files.root().string()));
+
+    auto package = registry.current_package();
+    EXPECT_EQ(package.root, std::filesystem::weakly_canonical(files.root()).string());
+    EXPECT_EQ(package.name, "App");
+    EXPECT_EQ(package.version, "1.2.3");
+    EXPECT_EQ(package.identity(), "App");
+}
+
+TEST(Eval, ImportedModuleHigherOrderBuiltinsKeepOwnedRuntime)
+{
+    test::TempModuleGraph files{"owned_runtime"};
+    files.write("App.Work", R"(
+module App.Work
+import Collections.Query.map
+import Collections.Query.reduce
+export let total = func (.xs *Int) -> Int {
+    reduce(map(xs, { x -> x * 2 }), 0, { acc, x -> acc + x })
+}
+)");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    auto result = loader.run_source("import App.Work.total\ntotal((1, 2, 3))\n", "<lifecycle>");
+    if (!result && std::holds_alternative<RuntimeError>(result.error()))
+    {
+        ADD_FAILURE() << std::get<RuntimeError>(result.error()).message;
+    }
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->value.as_int(), 12);
+    ASSERT_EQ(registry.state("App.Work"), ModuleState::Loaded);
+    EXPECT_NE(registry.runtime_artifact("App.Work"), nullptr);
+}
+
+TEST(Eval, RunnerRejectsImportedTypeErrorBeforeEvaluation)
+{
+    test::TempModuleGraph files{"runner_type_error"};
+    files.write("Bad.Types", "module Bad.Types\nexport let broken : Int = \"wrong\"\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    EXPECT_EQ(run_source("import Bad.Types.broken\nprintln(\"must not execute\")\n",
+                         "<runner-test>", false, &registry),
+              1);
+}
+
+TEST(RunnerLimits, InjectedLimitsReachParserPipeline)
+{
+    auto accepted_limits = std::make_shared<ExecutionLimits>();
+    accepted_limits->ast_nodes = 4;
+    EXPECT_EQ(run_source("1", "<limit-accepted>", false, nullptr, {}, {}, accepted_limits), 0);
+
+    auto rejected_limits = std::make_shared<ExecutionLimits>(*accepted_limits);
+    rejected_limits->ast_nodes = 0;
+    EXPECT_EQ(run_source("1", "<limit-rejected>", false, nullptr, {}, {}, rejected_limits), 1);
+}
+
+TEST(Eval, ReplStyleSessionKeepsImportedRuntimeAlive)
+{
+    test::TempModuleGraph files{"repl_runtime"};
+    files.write("App.Work", R"(
+module App.Work
+import Collections.Query.map
+export let twice = func (.xs *Int) -> *Int {
+    map(xs, { x -> x * 2 })
+}
+)");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    auto session = ModuleRuntime::create_detached("<repl>");
+    session->set_module_loader(&loader);
+
+    DiagnosticEngine first_diag;
+    auto first = loader.compile_source("import App.Work.twice\n", "<repl:1>", first_diag);
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(loader.evaluate_in(first, *session).has_value());
+
+    DiagnosticEngine second_diag;
+    auto second =
+        loader.compile_source("import App.Work.twice\ntwice((2, 4))\n", "<repl:2>", second_diag);
+    if (!second && !second_diag.diagnostics().empty())
+    {
+        ADD_FAILURE() << second_diag.diagnostics().back().message;
+    }
+    ASSERT_NE(second, nullptr);
+    auto result = loader.evaluate_in(second, *session);
+    if (!result && std::holds_alternative<RuntimeError>(result.error()))
+    {
+        ADD_FAILURE() << std::get<RuntimeError>(result.error()).message;
+    }
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->to_display(), "(4, 8)");
+    session->close();
+}
+
+TEST(Eval, ReplStyleSessionCanUnloadAndReloadImportedRuntime)
+{
+    test::TempModuleGraph files{"repl_unload_runtime"};
+    files.write("App.Work", R"(
+module App.Work
+export let value = 7
+)");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    auto session = ModuleRuntime::create_detached("<repl>");
+    session->set_module_loader(&loader);
+
+    DiagnosticEngine first_diag;
+    auto first = loader.compile_source("import App.Work.value\nvalue\n", "<repl:1>", first_diag);
+    ASSERT_NE(first, nullptr);
+    auto first_result = loader.evaluate_in(first, *session);
+    ASSERT_TRUE(first_result.has_value());
+    EXPECT_EQ(first_result->as_int(), 7);
+    ASSERT_EQ(registry.state("App.Work"), ModuleState::Loaded);
+
+    EXPECT_TRUE(loader.unload("App.Work"));
+    EXPECT_EQ(registry.state("App.Work"), ModuleState::Compiled);
+    EXPECT_EQ(registry.runtime_artifact("App.Work"), nullptr);
+
+    DiagnosticEngine second_diag;
+    auto second = loader.compile_source("import App.Work.value\nvalue\n", "<repl:2>", second_diag);
+    ASSERT_NE(second, nullptr);
+    auto second_result = loader.evaluate_in(second, *session);
+    ASSERT_TRUE(second_result.has_value());
+    EXPECT_EQ(second_result->as_int(), 7);
+    EXPECT_EQ(registry.state("App.Work"), ModuleState::Loaded);
+    session->close();
+}
+
+TEST(Eval, ReplStyleSessionClearSessionDetachesImportedModules)
+{
+    test::TempModuleGraph files{"repl_clear_session"};
+    files.write("App.Work", "module App.Work\nexport let value = 9\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    auto session = ModuleRuntime::create_detached("<repl>");
+    session->set_module_loader(&loader);
+
+    DiagnosticEngine diag;
+    auto compiled = loader.compile_source("import App.Work.value\nvalue\n", "<repl:1>", diag);
+    ASSERT_NE(compiled, nullptr);
+    ASSERT_TRUE(loader.evaluate_in(compiled, *session).has_value());
+    ASSERT_EQ(registry.state("App.Work"), ModuleState::Loaded);
+
+    loader.clear_session();
+    EXPECT_EQ(registry.state("App.Work"), ModuleState::Compiled);
+    EXPECT_EQ(registry.runtime_artifact("App.Work"), nullptr);
+    session->close();
+}
+
+TEST(Eval, DetachedSessionClearsLoaderBeforeLoaderDestruction)
+{
+    ModuleRegistry registry;
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    auto session = ModuleRuntime::create_detached("<detached-session>");
+    std::shared_ptr<CompiledModule> import_program;
+    {
+        ModuleLoader loader{registry, intrinsics};
+        session->set_module_loader(&loader);
+        ASSERT_TRUE(session->evaluator()->has_module_loader());
+        DiagnosticEngine diag;
+        import_program = loader.compile_source("import Core.print\n", "<detached-import>", diag);
+        ASSERT_NE(import_program, nullptr);
+    }
+    EXPECT_FALSE(session->evaluator()->has_module_loader());
+    auto result =
+        session->evaluator()->eval_program(ast::clone_node(import_program->expanded_program.get()));
+    ASSERT_FALSE(result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(result.error()));
+    EXPECT_NE(std::get<RuntimeError>(result.error()).message.find("active module loader"),
+              std::string::npos);
+    session->close();
+}
+
+TEST(Eval, StaleLoaderDoesNotClearNewerRuntimeAttachment)
+{
+    ModuleRegistry first_registry;
+    ModuleRegistry second_registry;
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    auto session = ModuleRuntime::create_detached("<reattached-session>");
+    auto first = std::make_unique<ModuleLoader>(first_registry, intrinsics);
+    auto second = std::make_unique<ModuleLoader>(second_registry, intrinsics);
+
+    session->set_module_loader(first.get());
+    session->set_module_loader(second.get());
+    first.reset();
+
+    EXPECT_TRUE(session->evaluator()->has_module_loader());
+    second.reset();
+    EXPECT_FALSE(session->evaluator()->has_module_loader());
+    session->close();
+}
+
+TEST(Eval, ModuleRuntimeCloseDoesNotWaitOnCallingActiveCall)
+{
+    auto runtime = ModuleRuntime::create_detached("<reentrant-close>");
+    auto token = runtime->weak_token().lock();
+    ASSERT_NE(token, nullptr);
+    auto active = token->try_acquire();
+    ASSERT_TRUE(static_cast<bool>(active));
+
+    runtime->close();
+
+    EXPECT_EQ(runtime->state(), ModuleRuntimeState::Running);
+    active = ActiveRuntimeCall{};
+    runtime->close();
+    EXPECT_EQ(runtime->state(), ModuleRuntimeState::Closed);
+}
+
+TEST(Eval, ActiveRuntimeCallKeepsRuntimeAliveAndReleasesAcquiringThread)
+{
+    auto runtime = ModuleRuntime::create_detached("<moved-active-call>");
+    auto weak_runtime = std::weak_ptr<ModuleRuntime>{runtime};
+    auto token = runtime->weak_token().lock();
+    ASSERT_NE(token, nullptr);
+    auto active = token->try_acquire();
+    ASSERT_TRUE(static_cast<bool>(active));
+    runtime.reset();
+    EXPECT_FALSE(weak_runtime.expired());
+
+    std::thread release_thread{[call = std::move(active)]() mutable
+                               { call = ActiveRuntimeCall{}; }};
+    release_thread.join();
+
+    EXPECT_TRUE(weak_runtime.expired());
+}
+
+TEST(Eval, LoaderPreservesSamePackageInternalVisibility)
+{
+    test::TempModuleGraph files{"loader_internal"};
+    {
+        std::ofstream manifest{files.root() / "package.lang"};
+        manifest << "package App\n";
+    }
+    files.write("App.A", "module App.A\ninternal let secret = 41\n");
+    files.write("App.B", "module App.B\n"
+                         "import App.A.secret\n"
+                         "export let reveal = secret + 1\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+
+    auto result = loader.run_source("import App.B.reveal\nreveal\n", "<package-main>");
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->value.as_int(), 42);
 }
 
 TEST(Eval, ExportLetImportedFromModuleSourceOk)
@@ -722,7 +1368,9 @@ TEST(Eval, DslBlockRequiresExpansion)
 
 TEST(Eval, StandardDslExpansionPhase8)
 {
-    auto shell = eval_ok("let r = try! #shell {: printf hi :}; r.stdout");
+    auto host = HostSession::create({.allow_shell = true}, std::filesystem::current_path());
+    ASSERT_TRUE(host.has_value()) << host.error().message;
+    auto shell = eval_ok_with_host("let r = try! #shell {: printf hi :}; r.stdout", *host);
     EXPECT_EQ(shell.kind(), ValueKind::String);
     EXPECT_EQ(shell.as_string(), "hi");
 
@@ -1010,6 +1658,36 @@ TEST(Eval, ModInts)
 {
     EXPECT_EQ(eval_ok("10 % 3").as_int(), 1);
 }
+TEST(Eval, IntAddOverflow)
+{
+    EvalHarness harness{"9223372036854775807 + 1"};
+    auto result = harness.run();
+    ASSERT_FALSE(result.has_value());
+    auto* error = std::get_if<RuntimeError>(&result.error());
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->message, "integer overflow");
+    EXPECT_TRUE(error->span.is_valid());
+}
+TEST(Eval, IntSubUnderflow)
+{
+    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) - 1"), "integer overflow");
+}
+TEST(Eval, IntMulOverflow)
+{
+    EXPECT_EQ(eval_runtime_error("3037000500 * 3037000500"), "integer overflow");
+}
+TEST(Eval, IntDivMinByNegativeOne)
+{
+    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) / -1"), "integer overflow");
+}
+TEST(Eval, IntModMinByNegativeOne)
+{
+    EXPECT_EQ(eval_runtime_error("(-9223372036854775807 - 1) % -1"), "integer overflow");
+}
+TEST(Eval, IntUnaryNegateMin)
+{
+    EXPECT_EQ(eval_runtime_error("-(-9223372036854775807 - 1)"), "integer overflow");
+}
 TEST(Eval, FloatArith)
 {
     EXPECT_DOUBLE_EQ(eval_ok("1.5 + 2.5").as_float(), 4.0);
@@ -1130,6 +1808,15 @@ TEST(Eval, MutIndexAssignChainedFieldWritesBack)
                      " b.xs.0 = 9; b.xs.0");
     EXPECT_EQ(v.as_int(), 9);
 }
+TEST(Eval, HugeNumericFieldDoesNotThrow)
+{
+    auto source = std::string{"let xs = (1, 2); xs.`"} + std::string(10'000, '9') + "`";
+    EXPECT_NO_THROW({
+        EvalHarness harness{source};
+        auto result = harness.run();
+        EXPECT_FALSE(result.has_value());
+    });
+}
 
 TEST(Eval, MutIndexAssignImmutableBindingRuntimeError)
 {
@@ -1143,6 +1830,30 @@ TEST(Eval, MutIndexAssignDoesNotMutateSourceCopy)
     auto v = eval_ok("let xs : *Int = (1, 2, 3); let ys : mut *Int = xs;"
                      " ys.0 = 9; xs.0");
     EXPECT_EQ(v.as_int(), 1);
+}
+
+TEST(Eval, PassingListCopiesWithCow)
+{
+    auto v = eval_ok(R"(
+        let mutate = func (.input *Int) -> Int {
+            let local : mut *Int = input
+            local.0 = 9
+            local.0
+        }
+        let xs = (1, 2, 3)
+        mutate(xs) * 10 + xs.0
+    )");
+    EXPECT_EQ(v.as_int(), 91);
+}
+
+TEST(Eval, AppendReturnsDetachedList)
+{
+    auto v = eval_ok(R"(
+        let xs = (1, 2)
+        let ys = append(xs, 3)
+        count(xs) * 100 + count(ys) * 10 + at(ys, 2)
+    )");
+    EXPECT_EQ(v.as_int(), 233);
 }
 
 // ── ref ─────────────────────────────────────────────────────────────────────
@@ -1385,6 +2096,46 @@ TEST(Eval, PackBroadcast_MutableCaptureUsesInlinePolicy)
         ASSERT_EQ(elem.kind(), ValueKind::Async);
         EXPECT_EQ(elem.as_async().run_policy, AsyncRunPolicy::InlineOnly);
     }
+}
+
+TEST(Eval, AsyncHostWorkerUsesValueSnapshotForCapturedCollections)
+{
+    EvalHarness h{R"(
+        let xs = (1, 2, 3)
+        let first = func () -> async Int { at(xs, 0) }
+        let pending = first()
+        append(xs, 99)
+        pending
+    )"};
+    auto result = h.run();
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->kind(), ValueKind::Async);
+
+    auto forced = h.evaluator.force_async(*result, SourceSpan{});
+    ASSERT_TRUE(forced.has_value());
+    EXPECT_EQ(result->as_async().run_policy, AsyncRunPolicy::HostWorkerEligible);
+    EXPECT_EQ(forced->as_int(), 1);
+}
+
+TEST(Eval, AsyncHostWorkerCannotElevateHostCapabilities)
+{
+    EvalHarness h{R"(
+        let runShell = func () -> async String {
+            let r = try! run("printf denied")
+            r.stdout
+        }
+        runShell()
+    )"};
+    auto result = h.run();
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->kind(), ValueKind::Async);
+
+    auto forced = h.evaluator.force_async(*result, SourceSpan{});
+    EXPECT_EQ(result->as_async().run_policy, AsyncRunPolicy::HostWorkerEligible);
+    ASSERT_FALSE(forced.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(forced.error()));
+    EXPECT_NE(std::get<RuntimeError>(forced.error()).message.find("shell access denied"),
+              std::string::npos);
 }
 
 TEST(Eval, PackBroadcast_RetainedAsyncValueSurvivesEvaluatorTeardown)
@@ -1695,6 +2446,109 @@ TEST(Eval, ListAppend)
     EXPECT_EQ(v.as_int(), 3);
 }
 
+TEST(Value, MutateListDetachesSharedStorage)
+{
+    auto original = Value::from_list({Value::from_int(1)});
+    auto copy = original;
+
+    copy.mutate_list([](auto& list) { list.push_back(Value::from_int(2)); });
+
+    ASSERT_EQ(original.as_list().size(), 1u);
+    EXPECT_EQ(original.as_list()[0].as_int(), 1);
+    ASSERT_EQ(copy.as_list().size(), 2u);
+    EXPECT_EQ(copy.as_list()[1].as_int(), 2);
+}
+
+TEST(Value, MutateNamedTupleDetachesSharedStorage)
+{
+    auto original = Value::from_named_tuple({{"x", Value::from_int(1)}});
+    auto copy = original;
+
+    copy.mutate_named_tuple([](auto& tuple) { tuple["x"] = Value::from_int(2); });
+
+    EXPECT_EQ(original.as_named_tuple().at("x").as_int(), 1);
+    EXPECT_EQ(copy.as_named_tuple().at("x").as_int(), 2);
+}
+
+TEST(Value, MutateDictDetachesSharedStorage)
+{
+    auto original = Value::from_dict({{Value::from_string("x"), Value::from_int(1)}});
+    auto copy = original;
+
+    copy.mutate_dict([](auto& dict)
+                     { dict.push_back({Value::from_string("y"), Value::from_int(2)}); });
+
+    ASSERT_EQ(original.as_dict().size(), 1u);
+    ASSERT_EQ(copy.as_dict().size(), 2u);
+    EXPECT_EQ(copy.as_dict()[1].second.as_int(), 2);
+}
+
+TEST(Value, PassingNamedTupleValueCopiesWithCow)
+{
+    auto original = Value::from_named_tuple({{"x", Value::from_int(1)}});
+    auto mutate_parameter = [](Value parameter)
+    {
+        parameter.mutate_named_tuple([](auto& tuple) { tuple["x"] = Value::from_int(9); });
+        return parameter;
+    };
+
+    auto mutated = mutate_parameter(original);
+
+    EXPECT_EQ(original.as_named_tuple().at("x").as_int(), 1);
+    EXPECT_EQ(mutated.as_named_tuple().at("x").as_int(), 9);
+}
+
+TEST(Value, PassingDictValueCopiesWithCow)
+{
+    auto original = Value::from_dict({{Value::from_string("x"), Value::from_int(1)}});
+    auto mutate_parameter = [](Value parameter)
+    {
+        parameter.mutate_dict(
+            [](auto& dict)
+            {
+                dict[0].second = Value::from_int(9);
+                dict.push_back({Value::from_string("y"), Value::from_int(2)});
+            });
+        return parameter;
+    };
+
+    auto mutated = mutate_parameter(original);
+
+    ASSERT_EQ(original.as_dict().size(), 1u);
+    EXPECT_EQ(original.as_dict()[0].second.as_int(), 1);
+    ASSERT_EQ(mutated.as_dict().size(), 2u);
+    EXPECT_EQ(mutated.as_dict()[0].second.as_int(), 9);
+    EXPECT_EQ(mutated.as_dict()[1].second.as_int(), 2);
+}
+
+#ifndef NDEBUG
+TEST(ValueDeathTest, WrongKindAccessorsFailFastInDebug)
+{
+    auto value = Value::from_int(1);
+    EXPECT_DEATH((void)value.as_range(), "Value kind mismatch");
+    EXPECT_DEATH((void)value.as_list(), "Value kind mismatch");
+    EXPECT_DEATH((void)value.as_struct_instance(), "Value kind mismatch");
+}
+#endif
+
+TEST(Value, CloneBoundedAppliesCollectionElementLimit)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->collection_elements = 3;
+    auto value = Value::from_list(
+        {Value::from_int(1), Value::from_named_tuple({{"x", Value::from_int(2)}})});
+
+    auto accepted = value.clone_bounded(limits);
+    ASSERT_TRUE(accepted.has_value()) << accepted.error();
+    ASSERT_EQ(accepted->as_list().size(), 2u);
+
+    limits = std::make_shared<ExecutionLimits>(*limits);
+    limits->collection_elements = 2;
+    auto rejected = value.clone_bounded(limits);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), "clone limit exceeded");
+}
+
 // ── Dict ──────────────────────────────────────────────────────────────────────
 TEST(Eval, DictLit)
 {
@@ -1716,6 +2570,80 @@ TEST(Eval, RangeInclusiveCollect)
     auto v = eval_ok("collect(1...5)");
     EXPECT_EQ(v.kind(), ValueKind::List);
     EXPECT_EQ(v.as_list().size(), 5u); // 1,2,3,4,5
+}
+
+TEST(Eval, CollectAppliesCollectionElementLimit)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->collection_elements = 3;
+    auto accepted = eval_ok_with_limits("collect(1...3)", limits);
+    EXPECT_EQ(accepted.as_list().size(), 3u);
+
+    limits = std::make_shared<ExecutionLimits>(*limits);
+    limits->collection_elements = 2;
+    EXPECT_TRUE(eval_runtime_error_with_limits("collect(1...3)", limits));
+}
+
+TEST(EvaluatorLimits, LiteralCollectionsAcceptAtLimitAndRejectOverLimit)
+{
+    auto accepted_limits = std::make_shared<ExecutionLimits>();
+    accepted_limits->collection_elements = 3;
+    EvalHarness accepted_tuple{"(1, 2, 3)", HostSession::deny_all(), accepted_limits};
+    ASSERT_TRUE(accepted_tuple.run().has_value());
+    EvalHarness accepted_named_tuple{"(.a 1, .b 2, .c 3)", HostSession::deny_all(),
+                                     accepted_limits};
+    ASSERT_TRUE(accepted_named_tuple.run().has_value());
+    EvalHarness accepted_dict{R"(["a" 1, "b" 2, "c" 3])", HostSession::deny_all(), accepted_limits};
+    ASSERT_TRUE(accepted_dict.run().has_value());
+
+    auto rejected_limits = std::make_shared<ExecutionLimits>(*accepted_limits);
+    rejected_limits->collection_elements = 2;
+    EvalHarness rejected_tuple{"(1, 2, 3)", HostSession::deny_all(), rejected_limits};
+    auto tuple_result = rejected_tuple.run();
+    ASSERT_FALSE(tuple_result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(tuple_result.error()));
+    EXPECT_EQ(std::get<RuntimeError>(tuple_result.error()).message,
+              "collection element limit exceeded");
+
+    EvalHarness rejected_named_tuple{"(.a 1, .b 2, .c 3)", HostSession::deny_all(),
+                                     rejected_limits};
+    auto named_tuple_result = rejected_named_tuple.run();
+    ASSERT_FALSE(named_tuple_result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(named_tuple_result.error()));
+    EXPECT_EQ(std::get<RuntimeError>(named_tuple_result.error()).message,
+              "collection element limit exceeded");
+
+    EvalHarness rejected_dict{R"(["a" 1, "b" 2, "c" 3])", HostSession::deny_all(), rejected_limits};
+    auto dict_result = rejected_dict.run();
+    ASSERT_FALSE(dict_result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(dict_result.error()));
+    EXPECT_EQ(std::get<RuntimeError>(dict_result.error()).message,
+              "collection element limit exceeded");
+}
+
+TEST(Eval, RecursionLimitReportsRuntimeError)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->evaluator_recursion = 4;
+    EXPECT_TRUE(
+        eval_runtime_error_with_limits("if true { if true { if true { if true { if true { 1 } else "
+                                       "{ 0 } } else { 0 } } else { 0 } } else { 0 } } else { 0 }",
+                                       limits));
+}
+
+TEST(Eval, RangeInclusiveInt64MaxSingleton)
+{
+    auto value = eval_ok("collect(9223372036854775807...9223372036854775807)");
+    ASSERT_EQ(value.as_list().size(), 1u);
+    EXPECT_EQ(value.as_list()[0].as_int(), std::numeric_limits<int64_t>::max());
+}
+TEST(Eval, RangeExclusiveInt64MinEmpty)
+{
+    auto value = eval_ok(R"(
+        let min = -9223372036854775807 - 1
+        collect(min..min)
+    )");
+    EXPECT_TRUE(value.as_list().empty());
 }
 
 // ── Pattern matching ──────────────────────────────────────────────────────────
@@ -2904,6 +3832,16 @@ TEST(Eval, Builtin_sqrt)
     auto v = eval_ok("sqrt(9.0)");
     EXPECT_DOUBLE_EQ(v.as_float(), 3.0);
 }
+TEST(Eval, BuiltinAbsMinOverflow)
+{
+    EvalHarness harness{"abs(-9223372036854775807 - 1)"};
+    auto result = harness.run();
+    ASSERT_FALSE(result.has_value());
+    auto* error = std::get_if<RuntimeError>(&result.error());
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->message, "integer overflow");
+    EXPECT_TRUE(error->span.is_valid());
+}
 
 TEST(Eval, Builtin_count)
 {
@@ -2932,6 +3870,60 @@ TEST(Eval, Builtin_reduce)
     EXPECT_EQ(v.as_int(), 10);
 }
 
+TEST(Eval, BuiltinSortPropagatesComparatorFailureWithoutContinuing)
+{
+    auto runtime = ModuleRuntime::create_detached("<sort-test>");
+    auto sort = runtime->environment()->lookup("sort");
+    ASSERT_TRUE(sort.has_value());
+    auto calls = std::make_shared<int>(0);
+    ClosureVal comparator;
+    comparator.native = [calls](std::vector<Value> args)
+    {
+        ++*calls;
+        if (*calls == 2)
+        {
+            return std::make_unique<NativeCallResult>(
+                NativeCallResult::runtime_error("comparator failed"));
+        }
+        return std::make_unique<NativeCallResult>(
+            NativeCallResult::value(Value::from_bool(args[0].as_int() < args[1].as_int())));
+    };
+
+    auto result = sort->as_closure().native(
+        {Value::from_list({Value::from_int(3), Value::from_int(2), Value::from_int(1)}),
+         Value::from_closure(std::move(comparator))});
+
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->kind(), NativeCallResult::Kind::RuntimeError);
+    EXPECT_EQ(result->message(), "comparator failed");
+    EXPECT_EQ(*calls, 2);
+    runtime->close();
+}
+
+TEST(Eval, BuiltinSortByInvokesKeyExactlyOncePerElement)
+{
+    auto runtime = ModuleRuntime::create_detached("<sort-by-test>");
+    auto sort_by = runtime->environment()->lookup("sortBy");
+    ASSERT_TRUE(sort_by.has_value());
+    auto calls = std::make_shared<int>(0);
+    ClosureVal key;
+    key.native = [calls](std::vector<Value> args)
+    {
+        ++*calls;
+        return std::make_unique<NativeCallResult>(NativeCallResult::value(std::move(args[0])));
+    };
+
+    auto result = sort_by->as_closure().native(
+        {Value::from_list({Value::from_int(3), Value::from_int(1), Value::from_int(2)}),
+         Value::from_closure(std::move(key))});
+
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->kind(), NativeCallResult::Kind::Value);
+    EXPECT_EQ(result->value().to_display(), "(1, 2, 3)");
+    EXPECT_EQ(*calls, 3);
+    runtime->close();
+}
+
 TEST(Eval, Builtin_toString)
 {
     auto v = eval_ok("toString(42)");
@@ -2956,7 +3948,7 @@ TEST(Eval, PathPhase1)
 
     auto home_path = eval_ok("'~' / 'Documents' / \"Project\"");
     EXPECT_EQ(home_path.kind(), ValueKind::Path);
-    EXPECT_EQ(home_path.as_string(), "/tmp/elysia_phase1_home/Documents/Project");
+    EXPECT_EQ(home_path.as_string(), "~/Documents/Project");
 
     auto relative = eval_ok("'.' / 'src'");
     EXPECT_EQ(relative.as_string(), "./src");
@@ -2980,13 +3972,24 @@ TEST(Eval, EnvPhase1)
     const char* name = "ELYSIA_PHASE1_ENV";
     unsetenv(name);
     EXPECT_TRUE(eval_ok("$ELYSIA_PHASE1_ENV").is_nil());
-    EXPECT_TRUE(eval_ok("env(\"ELYSIA_PHASE1_ENV\")").is_nil());
-    EXPECT_EQ(eval_ok("envOr(\"ELYSIA_PHASE1_ENV\", \"fallback\")").as_string(), "fallback");
+    {
+        auto host =
+            HostSession::create({.allow_environment = true}, std::filesystem::current_path());
+        ASSERT_TRUE(host.has_value()) << host.error().message;
+        EXPECT_TRUE(eval_ok_with_host("try! env(\"ELYSIA_PHASE1_ENV\")", *host).is_nil());
+        EXPECT_EQ(
+            eval_ok_with_host("try! envOr(\"ELYSIA_PHASE1_ENV\", \"fallback\")", *host).as_string(),
+            "fallback");
+    }
 
     setenv(name, "present", 1);
     EXPECT_EQ(eval_ok("$ELYSIA_PHASE1_ENV").as_string(), "present");
-    EXPECT_EQ(eval_ok("env(\"ELYSIA_PHASE1_ENV\")").as_string(), "present");
-    EXPECT_EQ(eval_ok("envOr(\"ELYSIA_PHASE1_ENV\", \"fallback\")").as_string(), "present");
+    auto host = HostSession::create({.allow_environment = true}, std::filesystem::current_path());
+    ASSERT_TRUE(host.has_value()) << host.error().message;
+    EXPECT_EQ(eval_ok_with_host("try! env(\"ELYSIA_PHASE1_ENV\")", *host).as_string(), "present");
+    EXPECT_EQ(
+        eval_ok_with_host("try! envOr(\"ELYSIA_PHASE1_ENV\", \"fallback\")", *host).as_string(),
+        "present");
     unsetenv(name);
 }
 
@@ -3026,8 +4029,8 @@ TEST(Eval, NativeIOErrorThrowPhase2)
 TEST(Eval, FilesystemQueriesPhase3)
 {
     namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_phase3_fs_queries";
-    fs::remove_all(root);
+    test::TempDirectory files{"phase3_fs_queries"};
+    const auto& root = files.root();
     fs::create_directories(root / "dir");
     {
         std::ofstream out{root / "file.txt"};
@@ -3035,26 +4038,32 @@ TEST(Eval, FilesystemQueriesPhase3)
     }
 
     auto path_literal = [](const fs::path& path) { return "'" + path.string() + "'"; };
+    auto host =
+        HostSession::create({.allow_fs_outside_root = true}, std::filesystem::current_path());
+    ASSERT_TRUE(host.has_value()) << host.error().message;
 
-    auto current = eval_ok("try! pwd()");
+    auto current = eval_ok_with_host("try! pwd()", *host);
     EXPECT_EQ(current.kind(), ValueKind::Path);
     EXPECT_FALSE(current.as_string().empty());
 
-    EXPECT_TRUE(eval_ok("exists(" + path_literal(root) + ")").as_bool());
-    EXPECT_TRUE(eval_ok("isDir(" + path_literal(root / "dir") + ")").as_bool());
-    EXPECT_TRUE(eval_ok("isFile(" + path_literal(root / "file.txt") + ")").as_bool());
-    EXPECT_FALSE(eval_ok("exists(" + path_literal(root / "missing") + ")").as_bool());
-    EXPECT_FALSE(eval_ok("isFile(" + path_literal(root / "dir") + ")").as_bool());
-    EXPECT_FALSE(eval_ok("isDir(" + path_literal(root / "file.txt") + ")").as_bool());
-
-    fs::remove_all(root);
+    EXPECT_TRUE(eval_ok_with_host("try! exists(" + path_literal(root) + ")", *host).as_bool());
+    EXPECT_TRUE(
+        eval_ok_with_host("try! isDir(" + path_literal(root / "dir") + ")", *host).as_bool());
+    EXPECT_TRUE(
+        eval_ok_with_host("try! isFile(" + path_literal(root / "file.txt") + ")", *host).as_bool());
+    EXPECT_FALSE(
+        eval_ok_with_host("try! exists(" + path_literal(root / "missing") + ")", *host).as_bool());
+    EXPECT_FALSE(
+        eval_ok_with_host("try! isFile(" + path_literal(root / "dir") + ")", *host).as_bool());
+    EXPECT_FALSE(
+        eval_ok_with_host("try! isDir(" + path_literal(root / "file.txt") + ")", *host).as_bool());
 }
 
 TEST(Eval, FilesystemEffectsPhase4)
 {
     namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_phase4_fs_effects";
-    fs::remove_all(root);
+    test::TempDirectory files{"phase4_fs_effects"};
+    const auto& root = files.root();
     fs::create_directories(root / "input");
     {
         std::ofstream out{root / "input" / "a.txt"};
@@ -3066,24 +4075,29 @@ TEST(Eval, FilesystemEffectsPhase4)
     }
 
     auto path_literal = [](const fs::path& path) { return "'" + path.string() + "'"; };
+    auto host =
+        HostSession::create({.allow_fs_outside_root = true}, std::filesystem::current_path());
+    ASSERT_TRUE(host.has_value()) << host.error().message;
 
-    auto listed = eval_ok("try! ls(" + path_literal(root / "input") + ")");
+    auto listed = eval_ok_with_host("try! ls(" + path_literal(root / "input") + ")", *host);
     ASSERT_EQ(listed.kind(), ValueKind::List);
     ASSERT_EQ(listed.as_list().size(), 2u);
-    EXPECT_EQ(listed.as_list()[0].as_string(), (root / "input" / "a.txt").string());
-    EXPECT_EQ(listed.as_list()[1].as_string(), (root / "input" / "b.txt").string());
+    EXPECT_EQ(listed.as_list()[0].as_string(), "a.txt");
+    EXPECT_EQ(listed.as_list()[1].as_string(), "b.txt");
 
-    auto contents = eval_ok("try! cat(" + path_literal(root / "input" / "a.txt") + ", " +
-                            path_literal(root / "input" / "b.txt") + ")");
+    auto contents = eval_ok_with_host("try! cat(" + path_literal(root / "input" / "a.txt") + ", " +
+                                          path_literal(root / "input" / "b.txt") + ")",
+                                      *host);
     EXPECT_EQ(contents.kind(), ValueKind::String);
     EXPECT_EQ(contents.as_string(), "alphabeta");
 
-    auto made = eval_ok("try! mkdir(" + path_literal(root / "created" / "nested") + ", true)");
+    auto made = eval_ok_with_host(
+        "try! mkdir(" + path_literal(root / "created" / "nested") + ", true)", *host);
     EXPECT_EQ(made.kind(), ValueKind::Path);
     EXPECT_TRUE(fs::is_directory(root / "created" / "nested"));
 
-    auto missing_message =
-        eval_ok("cat((" + path_literal(root / "missing.txt") + ")) catch IOError e { e.path }");
+    auto missing_message = eval_ok_with_host(
+        "cat((" + path_literal(root / "missing.txt") + ")) catch IOError e { e.path }", *host);
     EXPECT_EQ(missing_message.kind(), ValueKind::Path);
     EXPECT_EQ(missing_message.as_string(), (root / "missing.txt").string());
 
@@ -3100,34 +4114,37 @@ TEST(Eval, FilesystemEffectsPhase4)
         }
     } guard{original};
 
-    auto previous = eval_ok("try! cd(" + path_literal(root / "input") + ")");
+    auto previous = eval_ok_with_host("try! cd(" + path_literal(root / "input") + ")", *host);
     EXPECT_EQ(previous.kind(), ValueKind::Path);
     EXPECT_EQ(previous.as_string(), original.string());
-    EXPECT_EQ(fs::weakly_canonical(fs::current_path()), fs::weakly_canonical(root / "input"));
+    EXPECT_EQ(fs::current_path(), original);
 
     fs::current_path(original, error);
     ASSERT_FALSE(error);
-    fs::remove_all(root);
 }
 
 TEST(Eval, ProcessExecutionPhase5)
 {
-    auto stdout_text = eval_ok("let r = try! run(\"printf phase5\"); r.stdout");
+    namespace fs = std::filesystem;
+    test::TempDirectory files{"phase5_process"};
+    const auto& root = files.root();
+    HostCapabilities capabilities{.allow_shell = true, .allow_fs_outside_root = true};
+    auto host = HostSession::create(capabilities, root);
+    ASSERT_TRUE(host.has_value()) << host.error().message;
+
+    auto stdout_text = eval_ok_with_host("let r = try! run(\"printf phase5\"); r.stdout", *host);
     EXPECT_EQ(stdout_text.kind(), ValueKind::String);
     EXPECT_EQ(stdout_text.as_string(), "phase5");
 
-    auto stderr_text = eval_ok("let r = try! run(\"printf err >&2; exit 7\"); r.stderr");
+    auto stderr_text =
+        eval_ok_with_host("let r = try! run(\"printf err >&2; exit 7\"); r.stderr", *host);
     EXPECT_EQ(stderr_text.kind(), ValueKind::String);
     EXPECT_EQ(stderr_text.as_string(), "err");
 
-    auto code = eval_ok("let r = try! run(\"printf err >&2; exit 7\"); r.code");
+    auto code = eval_ok_with_host("let r = try! run(\"printf err >&2; exit 7\"); r.code", *host);
     EXPECT_EQ(code.kind(), ValueKind::Int);
     EXPECT_EQ(code.as_int(), 7);
 
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_phase5_process";
-    fs::remove_all(root);
-    fs::create_directories(root);
     {
         std::ofstream out{root / "input.txt"};
         out << "alpha\n";
@@ -3137,18 +4154,112 @@ TEST(Eval, ProcessExecutionPhase5)
 
     auto path_literal = [](const fs::path& path) { return "'" + path.string() + "'"; };
 
-    auto lines = eval_ok("try! grep(\"alpha\", " + path_literal(root / "input.txt") + ")");
+    auto lines =
+        eval_ok_with_host("try! grep(\"alpha\", " + path_literal(root / "input.txt") + ")", *host);
     ASSERT_EQ(lines.kind(), ValueKind::List);
     ASSERT_EQ(lines.as_list().size(), 2u);
     EXPECT_EQ(lines.as_list()[0].as_string(), "alpha");
     EXPECT_EQ(lines.as_list()[1].as_string(), "alphabet");
 
-    auto missing_path = eval_ok("grep(\"alpha\", " + path_literal(root / "missing.txt") +
-                                ") catch IOError e { e.path }");
+    auto missing_path = eval_ok_with_host("grep(\"alpha\", " + path_literal(root / "missing.txt") +
+                                              ") catch IOError e { e.path }",
+                                          *host);
     EXPECT_EQ(missing_path.kind(), ValueKind::Path);
     EXPECT_EQ(missing_path.as_string(), (root / "missing.txt").string());
+}
 
-    fs::remove_all(root);
+TEST(EvaluatorLimits, FilesystemBuiltinsCheckLimitsBeforeGrowth)
+{
+    namespace fs = std::filesystem;
+    test::TempModuleGraph files{"filesystem_limits"};
+    const auto input = files.root() / "input";
+    fs::create_directories(input);
+    std::ofstream{input / "a.txt"} << "12";
+    std::ofstream{input / "b.txt"} << "34";
+    auto host = HostSession::create({}, files.root());
+    ASSERT_TRUE(host.has_value()) << host.error().message;
+
+    auto accepted_limits = std::make_shared<ExecutionLimits>();
+    accepted_limits->directory_entries = 2;
+    accepted_limits->content_bytes = 4;
+    EvalHarness accepted_ls{"try! ls('input')", *host, accepted_limits};
+    EXPECT_EQ(accepted_ls.run().value_or(Value::nil()).as_list().size(), 2U);
+    EvalHarness accepted_cat{"try! cat('input/a.txt', 'input/b.txt')", *host, accepted_limits};
+    EXPECT_EQ(accepted_cat.run().value_or(Value::nil()).as_string(), "1234");
+    EvalHarness accepted_grep{R"(try! grep("12", 'input/a.txt'))", *host, accepted_limits};
+    EXPECT_EQ(accepted_grep.run().value_or(Value::nil()).as_list().size(), 1U);
+
+    auto rejected_limits = std::make_shared<ExecutionLimits>(*accepted_limits);
+    rejected_limits->directory_entries = 1;
+    rejected_limits->content_bytes = 3;
+    EvalHarness rejected_ls{"ls('input') catch IOError e { e.message }", *host, rejected_limits};
+    EXPECT_NE(rejected_ls.run().value_or(Value::nil()).as_string().find("limit"),
+              std::string::npos);
+    EvalHarness rejected_cat{"cat('input/a.txt', 'input/b.txt') catch IOError e { e.message }",
+                             *host, rejected_limits};
+    EXPECT_NE(rejected_cat.run().value_or(Value::nil()).as_string().find("limit"),
+              std::string::npos);
+
+    rejected_limits = std::make_shared<ExecutionLimits>(*rejected_limits);
+    rejected_limits->content_bytes = 1;
+    EvalHarness rejected_grep{R"(grep("12", 'input/a.txt') catch IOError e { e.message })", *host,
+                              rejected_limits};
+    EXPECT_NE(rejected_grep.run().value_or(Value::nil()).as_string().find("limit"),
+              std::string::npos);
+}
+
+TEST(EvaluatorLimits, GrepAcceptsLineCountAtLimitAndRejectsOverLimit)
+{
+    test::TempModuleGraph files{"grep_collection_limit"};
+    std::ofstream{files.root() / "input.txt"} << "match\nmatch\n";
+    auto host = HostSession::create({}, files.root());
+    ASSERT_TRUE(host.has_value()) << host.error().message;
+
+    auto accepted_limits = std::make_shared<ExecutionLimits>();
+    accepted_limits->collection_elements = 2;
+    EvalHarness accepted{R"(try! grep("match", 'input.txt'))", *host, accepted_limits};
+    EXPECT_EQ(accepted.run().value_or(Value::nil()).as_list().size(), 2U);
+
+    auto rejected_limits = std::make_shared<ExecutionLimits>(*accepted_limits);
+    rejected_limits->collection_elements = 1;
+    EvalHarness rejected{R"(grep("match", 'input.txt'))", *host, rejected_limits};
+    auto rejected_result = rejected.run();
+    ASSERT_FALSE(rejected_result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(rejected_result.error()));
+    EXPECT_EQ(std::get<RuntimeError>(rejected_result.error()).message,
+              "collection element limit exceeded");
+}
+
+TEST(Eval, HostCapabilitiesDenyShellAndEnvironmentByDefault)
+{
+    auto shell = eval_ok("run(\"printf denied\") catch IOError e { e.message }");
+    ASSERT_EQ(shell.kind(), ValueKind::String);
+    EXPECT_EQ(shell.as_string(), "shell access denied");
+
+    auto environment = eval_ok("envOr(\"PATH\", \"fallback\") catch IOError e { e.message }");
+    ASSERT_EQ(environment.kind(), ValueKind::String);
+    EXPECT_EQ(environment.as_string(), "environment access denied");
+}
+
+TEST(Eval, HostCapabilitiesKeepLogicalCwdOutOfProcessCwd)
+{
+    namespace fs = std::filesystem;
+    test::TempDirectory files{"host_cwd"};
+    const auto& root = files.root();
+    fs::create_directories(root / "work");
+    auto host = HostSession::create({.allow_shell = true}, root);
+    ASSERT_TRUE(host.has_value()) << host.error().message;
+    std::error_code error;
+    const auto original = fs::current_path(error);
+    ASSERT_FALSE(error);
+
+    auto previous = eval_ok_with_host("try! cd('work')", *host);
+    EXPECT_EQ(previous.kind(), ValueKind::Path);
+    EXPECT_EQ(previous.as_string(), fs::canonical(root).string());
+    EXPECT_EQ(fs::current_path(), original);
+
+    auto pwd = eval_ok_with_host("let r = try! run(\"pwd\"); r.stdout", *host);
+    EXPECT_EQ(pwd.as_string(), fs::canonical(root / "work").string() + "\n");
 }
 
 TEST(Eval, QueryPipelineHelpersPhase6)
@@ -3232,7 +4343,9 @@ TEST(Eval, StandardLibraryModulesPhase7)
         EXPECT_EQ(result->as_string(), "42");
     }
     {
-        EvalHarness h{"import OS as OS; let p = try! OS.pwd(); isDir(p)"};
+        auto host = HostSession::create({}, std::filesystem::current_path());
+        ASSERT_TRUE(host.has_value()) << host.error().message;
+        EvalHarness h{"import OS as OS; let p = try! OS.pwd(); try! isDir(p)", *host};
         ModuleRegistry registry;
         h.evaluator.set_module_registry(&registry);
         auto result = h.run();
@@ -3240,8 +4353,10 @@ TEST(Eval, StandardLibraryModulesPhase7)
         EXPECT_TRUE(result->as_bool());
     }
     {
+        auto host = HostSession::create({.allow_shell = true}, std::filesystem::current_path());
+        ASSERT_TRUE(host.has_value()) << host.error().message;
         EvalHarness h{
-            "import OS.Shell as Shell; let r = try! Shell.run(\"printf module\"); r.stdout"};
+            "import OS.Shell as Shell; let r = try! Shell.run(\"printf module\"); r.stdout", *host};
         ModuleRegistry registry;
         h.evaluator.set_module_registry(&registry);
         auto result = h.run();
@@ -3395,6 +4510,39 @@ TEST(Eval, Some_FieldAccessDerefs)
         a.name
     )");
     EXPECT_EQ(v.as_string(), "Rex");
+}
+
+TEST(Eval, SomeFieldAccessUsesBoundedClone)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->collection_elements = 3;
+    EvalHarness harness{R"(
+        let Box = struct (.items *Int)
+        let value : some Bag = Box(.items (1, 2, 3))
+        value.items
+    )",
+                        HostSession::deny_all(), limits};
+
+    auto result = harness.run();
+    ASSERT_FALSE(result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(result.error()));
+    EXPECT_EQ(std::get<RuntimeError>(result.error()).message, "clone limit exceeded");
+}
+
+TEST(Eval, ErrorFieldAccessUsesBoundedClone)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->collection_elements = 3;
+    EvalHarness harness{R"(
+        let fail = func () -> Int?ParseError { throw ParseError (.items (1, 2, 3)) }
+        match fail() { case error -> error.items }
+    )",
+                        HostSession::deny_all(), limits};
+
+    auto result = harness.run();
+    ASSERT_FALSE(result.has_value());
+    ASSERT_TRUE(std::holds_alternative<RuntimeError>(result.error()));
+    EXPECT_EQ(std::get<RuntimeError>(result.error()).message, "clone limit exceeded");
 }
 
 // ── Ownership / ARC (owned, shared, weak) ─────────────────────────────────────

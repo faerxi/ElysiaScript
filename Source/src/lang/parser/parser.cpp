@@ -73,8 +73,14 @@ static std::string diagnostic_token_name(TokenKind kind)
 using namespace ast;
 
 // ── Token management ──────────────────────────────────────────────────────────
-Parser::Parser(Lexer& lexer, DiagnosticEngine& diag)
-    : _lexer(lexer), _diag(diag), _cur(lexer.next())
+Parser::Parser(Lexer& lexer, DiagnosticEngine& diag, SharedExecutionLimits limits)
+    : Parser(lexer, diag, std::make_shared<ParseContext>(std::move(limits)))
+{
+}
+
+Parser::Parser(Lexer& lexer, DiagnosticEngine& diag, std::shared_ptr<ParseContext> context)
+    : _lexer(lexer), _diag(diag), _context(std::move(context)), _limits(_context->limits),
+      _cur(lexer.next())
 {
 }
 
@@ -103,6 +109,13 @@ Token Parser::expect(TokenKind k)
 {
     if (_cur.kind != k)
     {
+        if (_context->recursion_limit_reported)
+        {
+            Token fake;
+            fake.kind = k;
+            fake.span = _cur.span;
+            return fake;
+        }
         _diag.error(_cur.span, "expected " + diagnostic_token_name(k) + ", got " +
                                    diagnostic_token_name(_cur.kind));
         // Return a synthetic token so callers can continue
@@ -276,10 +289,10 @@ NodePtr Parser::parse_primary()
             if (seg.is_interp)
             {
                 // Parse the interpolated source inline
-                SourceManager sub_sm{seg.interp_src, "<interp>"};
-                DiagnosticEngine sub_diag;
+                SourceManager sub_sm{seg.interp_src, "<interp>", _limits};
+                DiagnosticEngine sub_diag{_limits};
                 Lexer sub_lex{sub_sm, sub_diag};
-                Parser sub_p{sub_lex, sub_diag};
+                Parser sub_p{sub_lex, sub_diag, _context};
                 out.expr = sub_p.parse_expr();
                 // Propagate errors
                 for (const auto& d : sub_diag.diagnostics())
@@ -773,10 +786,39 @@ NodePtr Parser::parse_call_or_access(NodePtr node, bool allow_application)
 // ── Top-level expression parser ────────────────────────────────────────────────
 NodePtr Parser::parse_expr(int min_bp)
 {
-    auto left = parse_prefix();
-    left = parse_call_or_access(std::move(left));
-    left = parse_infix(std::move(left), min_bp);
-    return left;
+    RecursionGuard recursion{_context->recursion_depth, _limits->parser_recursion};
+    if (!recursion)
+    {
+        if (!_context->recursion_limit_reported)
+        {
+            _context->recursion_limit_reported = true;
+            _diag.error(cur_span(), "parser recursion limit exceeded");
+        }
+        return nullptr;
+    }
+    try
+    {
+        auto left = parse_prefix();
+        if (!left)
+        {
+            return nullptr;
+        }
+        left = parse_call_or_access(std::move(left));
+        if (!left)
+        {
+            return nullptr;
+        }
+        left = parse_infix(std::move(left), min_bp);
+        return left;
+    }
+    catch (const AstLimitExceeded&)
+    {
+        if (_context->recursion_depth == 1)
+        {
+            return nullptr;
+        }
+        throw;
+    }
 }
 
 NodePtr Parser::parse_dsl_block(DslBlockContext context)
@@ -945,13 +987,31 @@ NodePtr Parser::parse_block_or_expr()
 // ── if expression ─────────────────────────────────────────────────────────────
 NodePtr Parser::parse_if_expr()
 {
+    RecursionGuard recursion{_context->recursion_depth, _limits->parser_recursion};
+    if (!recursion)
+    {
+        if (!_context->recursion_limit_reported)
+        {
+            _context->recursion_limit_reported = true;
+            _diag.error(cur_span(), "parser recursion limit exceeded");
+        }
+        return nullptr;
+    }
     SourceSpan s = cur_span();
     expect(TokenKind::If);
     auto saved_suppress_trailing_closure = _suppress_trailing_closure;
     _suppress_trailing_closure = true;
     auto cond = parse_expr();
     _suppress_trailing_closure = saved_suppress_trailing_closure;
+    if (!cond)
+    {
+        return nullptr;
+    }
     auto then_ = parse_block();
+    if (!then_)
+    {
+        return nullptr;
+    }
     NodePtr else_;
     if (match(TokenKind::Else))
     {
@@ -962,6 +1022,10 @@ NodePtr Parser::parse_if_expr()
         else
         {
             else_ = parse_block();
+        }
+        if (!else_)
+        {
+            return nullptr;
         }
     }
     SourceSpan end = else_ ? else_->span : then_->span;
@@ -1857,8 +1921,8 @@ NodeList Parser::parse_property_decls(const ast::Node* target_type)
     std::vector<Param> params;
     params.push_back(Param{"self", clone_node(target_type), nullptr, false});
     SourceSpan end = getter_body ? getter_body->span : s;
-    auto fn = make_node(SourceSpan::merge(s, end),
-                        FuncExpr{nullptr, std::move(params), nullptr, std::move(getter_body), false});
+    auto fn = make_node(SourceSpan::merge(s, end), FuncExpr{nullptr, std::move(params), nullptr,
+                                                            std::move(getter_body), false});
 
     LetDecl ld;
     ld.name = name;
@@ -1872,7 +1936,8 @@ NodeList Parser::parse_property_decls(const ast::Node* target_type)
         auto ref_mut_self = make_node(self_span, RefTypeExpr{std::move(mut_self)});
         std::vector<Param> setter_all_params;
         setter_all_params.push_back(Param{"self", std::move(ref_mut_self), nullptr, true});
-        setter_all_params.insert(setter_all_params.end(), std::make_move_iterator(setter_params.begin()),
+        setter_all_params.insert(setter_all_params.end(),
+                                 std::make_move_iterator(setter_params.begin()),
                                  std::make_move_iterator(setter_params.end()));
         SourceSpan setter_end = setter_body->span;
         auto setter_fn = make_node(SourceSpan::merge(s, setter_end),
@@ -2115,155 +2180,177 @@ std::string Parser::parse_member_name()
 // ── Pattern parser ────────────────────────────────────────────────────────────
 NodePtr Parser::parse_pattern()
 {
-    SourceSpan s = cur_span();
-    NodePtr pat;
+    RecursionGuard recursion{_context->recursion_depth, _limits->parser_recursion};
+    if (!recursion)
+    {
+        if (!_context->recursion_limit_reported)
+        {
+            _context->recursion_limit_reported = true;
+            _diag.error(cur_span(), "parser recursion limit exceeded");
+        }
+        return nullptr;
+    }
+    try
+    {
+        SourceSpan s = cur_span();
+        NodePtr pat;
 
-    // Wildcard: _
-    if (check(TokenKind::Underscore))
-    {
-        consume();
-        pat = make_node(s, WildcardPat{});
-    }
-    else if (check(TokenKind::Hash))
-    {
-        pat = parse_dsl_block(DslBlockContext::Pattern);
-    }
-    // Value pattern: =expr
-    else if (check(TokenKind::Eq))
-    {
-        consume();
-        auto expr = parse_expr(51); // above comparison so we don't grab too much
-        pat = make_node(SourceSpan::merge(s, expr->span), ValuePat{std::move(expr)});
-    }
-    // Non-strict type pattern: :T
-    else if (check(TokenKind::Colon))
-    {
-        consume();
-        auto type_expr = parse_type();
-        return make_node(SourceSpan::merge(s, type_expr->span),
-                         TypePat{nullptr, std::move(type_expr), false, {}});
-    }
-    // Named tuple pattern: (.x, .y)
-    else if (check(TokenKind::LParen) && _lexer.peek().kind == TokenKind::Dot)
-    {
-        consume(); // '('
-        NamedTuplePat tuple_pat;
-        while (!check(TokenKind::RParen) && !_at_eof)
+        // Wildcard: _
+        if (check(TokenKind::Underscore))
         {
-            expect(TokenKind::Dot);
-            std::string fname = expect(TokenKind::Identifier).string_val;
-            NodePtr vpat;
-            SourceSpan field_span = cur_span();
-            if (match(TokenKind::Eq))
-            {
-                vpat = parse_pattern();
-            }
-            else if (match(TokenKind::Colon))
-            {
-                auto type_expr = parse_type();
-                auto bind = make_node(field_span, BindPat{fname});
-                vpat = make_node(SourceSpan::merge(field_span, type_expr->span),
-                                 TypePat{std::move(bind), std::move(type_expr), false, {}});
-            }
-            else if (match(TokenKind::Percent))
-            {
-                auto nested = parse_pattern();
-                auto bind = make_node(field_span, BindPat{fname});
-                vpat = make_node(SourceSpan::merge(field_span, nested->span),
-                                 NestedPat{std::move(bind), std::move(nested)});
-            }
-            tuple_pat.fields.push_back({std::move(fname), std::move(vpat)});
-            if (!match(TokenKind::Comma))
-            {
-                break;
-            }
+            consume();
+            pat = make_node(s, WildcardPat{});
         }
-        expect(TokenKind::RParen);
-        pat = make_node(s, std::move(tuple_pat));
-    }
-    // List pattern: (a, *rest, b)
-    else if (check(TokenKind::LParen))
-    {
-        consume();
-        ListPat list_pat;
-        bool saw_pack = false;
-        while (!check(TokenKind::RParen) && !_at_eof)
+        else if (check(TokenKind::Hash))
         {
-            bool is_pack = match(TokenKind::Star);
-            if (is_pack)
+            pat = parse_dsl_block(DslBlockContext::Pattern);
+        }
+        // Value pattern: =expr
+        else if (check(TokenKind::Eq))
+        {
+            consume();
+            auto expr = parse_expr(51); // above comparison so we don't grab too much
+            pat = make_node(SourceSpan::merge(s, expr->span), ValuePat{std::move(expr)});
+        }
+        // Non-strict type pattern: :T
+        else if (check(TokenKind::Colon))
+        {
+            consume();
+            auto type_expr = parse_type();
+            return make_node(SourceSpan::merge(s, type_expr->span),
+                             TypePat{nullptr, std::move(type_expr), false, {}});
+        }
+        // Named tuple pattern: (.x, .y)
+        else if (check(TokenKind::LParen) && _lexer.peek().kind == TokenKind::Dot)
+        {
+            consume(); // '('
+            NamedTuplePat tuple_pat;
+            while (!check(TokenKind::RParen) && !_at_eof)
             {
-                if (saw_pack)
+                expect(TokenKind::Dot);
+                std::string fname = expect(TokenKind::Identifier).string_val;
+                NodePtr vpat;
+                SourceSpan field_span = cur_span();
+                if (match(TokenKind::Eq))
                 {
-                    _diag.error(cur_span(), "list pattern may contain at most one pack");
+                    vpat = parse_pattern();
                 }
-                saw_pack = true;
+                else if (match(TokenKind::Colon))
+                {
+                    auto type_expr = parse_type();
+                    auto bind = make_node(field_span, BindPat{fname});
+                    vpat = make_node(SourceSpan::merge(field_span, type_expr->span),
+                                     TypePat{std::move(bind), std::move(type_expr), false, {}});
+                }
+                else if (match(TokenKind::Percent))
+                {
+                    auto nested = parse_pattern();
+                    auto bind = make_node(field_span, BindPat{fname});
+                    vpat = make_node(SourceSpan::merge(field_span, nested->span),
+                                     NestedPat{std::move(bind), std::move(nested)});
+                }
+                tuple_pat.fields.push_back({std::move(fname), std::move(vpat)});
+                if (!match(TokenKind::Comma))
+                {
+                    break;
+                }
             }
-            auto elem_pat = parse_pattern();
-            list_pat.elements.push_back({std::move(elem_pat), is_pack});
-            if (!match(TokenKind::Comma))
+            expect(TokenKind::RParen);
+            pat = make_node(s, std::move(tuple_pat));
+        }
+        // List pattern: (a, *rest, b)
+        else if (check(TokenKind::LParen))
+        {
+            consume();
+            ListPat list_pat;
+            bool saw_pack = false;
+            while (!check(TokenKind::RParen) && !_at_eof)
             {
-                break;
+                bool is_pack = match(TokenKind::Star);
+                if (is_pack)
+                {
+                    if (saw_pack)
+                    {
+                        _diag.error(cur_span(), "list pattern may contain at most one pack");
+                    }
+                    saw_pack = true;
+                }
+                auto elem_pat = parse_pattern();
+                list_pat.elements.push_back({std::move(elem_pat), is_pack});
+                if (!match(TokenKind::Comma))
+                {
+                    break;
+                }
+            }
+            expect(TokenKind::RParen);
+            pat = make_node(s, std::move(list_pat));
+        }
+        // Strict type pattern: TypeName binding  or  binding pattern
+        else if (check(TokenKind::Identifier))
+        {
+            std::string first_name = consume().string_val;
+            bool looks_like_type =
+                !first_name.empty() && std::isupper(static_cast<unsigned char>(first_name[0]));
+            if (looks_like_type && check(TokenKind::LParen))
+            {
+                auto case_expr = make_node(s, Ident{first_name});
+                auto case_pat = make_node(s, ValuePat{std::move(case_expr)});
+                auto payload_pat = parse_pattern();
+                pat = make_node(SourceSpan::merge(s, payload_pat->span),
+                                NestedPat{std::move(case_pat), std::move(payload_pat)});
+            }
+            else if (looks_like_type && check(TokenKind::Identifier))
+            {
+                std::string binding = consume().string_val;
+                auto type_expr = make_node(s, NamedTypeExpr{first_name, {}});
+                pat =
+                    make_node(s, TypePat{nullptr, std::move(type_expr), true, std::move(binding)});
+            }
+            else if (looks_like_type)
+            {
+                auto case_expr = make_node(s, Ident{first_name});
+                pat = make_node(s, ValuePat{std::move(case_expr)});
+            }
+            else
+            {
+                pat = make_node(s, BindPat{std::move(first_name)});
             }
         }
-        expect(TokenKind::RParen);
-        pat = make_node(s, std::move(list_pat));
-    }
-    // Strict type pattern: TypeName binding  or  binding pattern
-    else if (check(TokenKind::Identifier))
-    {
-        std::string first_name = consume().string_val;
-        bool looks_like_type =
-            !first_name.empty() && std::isupper(static_cast<unsigned char>(first_name[0]));
-        if (looks_like_type && check(TokenKind::LParen))
-        {
-            auto case_expr = make_node(s, Ident{first_name});
-            auto case_pat = make_node(s, ValuePat{std::move(case_expr)});
-            auto payload_pat = parse_pattern();
-            pat = make_node(SourceSpan::merge(s, payload_pat->span),
-                            NestedPat{std::move(case_pat), std::move(payload_pat)});
-        }
-        else if (looks_like_type && check(TokenKind::Identifier))
-        {
-            std::string binding = consume().string_val;
-            auto type_expr = make_node(s, NamedTypeExpr{first_name, {}});
-            pat = make_node(s, TypePat{nullptr, std::move(type_expr), true, std::move(binding)});
-        }
-        else if (looks_like_type)
-        {
-            auto case_expr = make_node(s, Ident{first_name});
-            pat = make_node(s, ValuePat{std::move(case_expr)});
-        }
+        // Literal pattern → ValuePat with the literal
         else
         {
-            pat = make_node(s, BindPat{std::move(first_name)});
+            auto lit = parse_primary();
+            pat = make_node(SourceSpan::merge(s, lit->span), ValuePat{std::move(lit)});
         }
-    }
-    // Literal pattern → ValuePat with the literal
-    else
-    {
-        auto lit = parse_primary();
-        pat = make_node(SourceSpan::merge(s, lit->span), ValuePat{std::move(lit)});
-    }
 
-    while (true)
-    {
-        if (match(TokenKind::Colon))
+        while (true)
         {
-            auto type_expr = parse_type();
-            pat = make_node(SourceSpan::merge(pat->span, type_expr->span),
-                            TypePat{std::move(pat), std::move(type_expr), false, {}});
-            continue;
+            if (match(TokenKind::Colon))
+            {
+                auto type_expr = parse_type();
+                pat = make_node(SourceSpan::merge(pat->span, type_expr->span),
+                                TypePat{std::move(pat), std::move(type_expr), false, {}});
+                continue;
+            }
+            if (match(TokenKind::Percent))
+            {
+                auto nested = parse_pattern();
+                pat = make_node(SourceSpan::merge(pat->span, nested->span),
+                                NestedPat{std::move(pat), std::move(nested)});
+                continue;
+            }
+            break;
         }
-        if (match(TokenKind::Percent))
-        {
-            auto nested = parse_pattern();
-            pat = make_node(SourceSpan::merge(pat->span, nested->span),
-                            NestedPat{std::move(pat), std::move(nested)});
-            continue;
-        }
-        break;
+        return pat;
     }
-    return pat;
+    catch (const AstLimitExceeded&)
+    {
+        if (_context->recursion_depth == 1)
+        {
+            return nullptr;
+        }
+        throw;
+    }
 }
 
 // ── Type parser ───────────────────────────────────────────────────────────────
@@ -2500,34 +2587,62 @@ NodePtr Parser::parse_type_postfix(NodePtr t)
 
 NodePtr Parser::parse_type()
 {
-    auto t = parse_type_primary();
-    return parse_type_postfix(std::move(t));
+    RecursionGuard recursion{_context->recursion_depth, _limits->parser_recursion};
+    if (!recursion)
+    {
+        if (!_context->recursion_limit_reported)
+        {
+            _context->recursion_limit_reported = true;
+            _diag.error(cur_span(), "parser recursion limit exceeded");
+        }
+        return nullptr;
+    }
+    try
+    {
+        auto t = parse_type_primary();
+        return parse_type_postfix(std::move(t));
+    }
+    catch (const AstLimitExceeded&)
+    {
+        if (_context->recursion_depth == 1)
+        {
+            return nullptr;
+        }
+        throw;
+    }
 }
 
 // ── Program ───────────────────────────────────────────────────────────────────
 NodePtr Parser::parse_program()
 {
-    SourceSpan s = cur_span();
-    Block program;
-    while (!_at_eof)
+    try
     {
-        while (match(TokenKind::Semicolon))
+        SourceSpan s = cur_span();
+        Block program;
+        while (!_at_eof)
         {
+            while (match(TokenKind::Semicolon))
+            {
+            }
+            if (_at_eof) break;
+            if (auto decl = parse_decl())
+            {
+                program.stmts.push_back(std::move(decl));
+            }
+            else
+            {
+                sync();
+            }
+            while (match(TokenKind::Semicolon))
+            {
+            }
         }
-        if (_at_eof) break;
-        if (auto decl = parse_decl())
-        {
-            program.stmts.push_back(std::move(decl));
-        }
-        else
-        {
-            sync();
-        }
-        while (match(TokenKind::Semicolon))
-        {
-        }
+        return make_node(s, std::move(program));
     }
-    return make_node(s, std::move(program));
+    catch (const AstLimitExceeded&)
+    {
+        return nullptr;
+    }
 }
 
 } // namespace elysc

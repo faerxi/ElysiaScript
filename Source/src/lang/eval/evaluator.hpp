@@ -3,6 +3,8 @@
 #include "diag/diagnostic.hpp"
 #include "environment.hpp"
 #include "lang/ast/node.hpp"
+#include "runtime/execution_limits.hpp"
+#include "runtime/host_capabilities.hpp"
 #include "value.hpp"
 
 #include <expected>
@@ -15,6 +17,9 @@
 namespace elysc
 {
 class ModuleRegistry;
+class ModuleLoader;
+class EnvironmentDomain;
+struct RuntimeLifetimeToken;
 } // namespace elysc
 
 namespace elysc
@@ -68,9 +73,29 @@ class Evaluator
 {
   public:
     explicit Evaluator(DiagnosticEngine& diag);
+    Evaluator(DiagnosticEngine& diag, std::shared_ptr<HostSession> host,
+              SharedExecutionLimits limits = default_execution_limits());
+    Evaluator(DiagnosticEngine& diag, std::shared_ptr<Environment> environment,
+              std::weak_ptr<RuntimeLifetimeToken> token);
+    Evaluator(DiagnosticEngine& diag, std::shared_ptr<Environment> environment,
+              std::weak_ptr<RuntimeLifetimeToken> token, std::shared_ptr<HostSession> host,
+              SharedExecutionLimits limits = default_execution_limits());
+    Evaluator(DiagnosticEngine& diag, std::shared_ptr<Environment> environment,
+              std::weak_ptr<RuntimeLifetimeToken> token, std::shared_ptr<EnvironmentDomain> domain,
+              std::shared_ptr<HostSession> host,
+              SharedExecutionLimits limits = default_execution_limits());
     ~Evaluator();
 
     void set_module_registry(ModuleRegistry* reg);
+    void set_module_loader(ModuleLoader* loader) noexcept { _module_loader = loader; }
+    void clear_module_loader(const ModuleLoader* expected) noexcept
+    {
+        if (_module_loader == expected)
+        {
+            _module_loader = nullptr;
+        }
+    }
+    [[nodiscard]] bool has_module_loader() const noexcept { return _module_loader != nullptr; }
     [[nodiscard]] std::set<std::string> module_exports() const;
     [[nodiscard]] std::set<std::string> module_internals() const;
 
@@ -82,12 +107,23 @@ class Evaluator
     [[nodiscard]] EvalResult eval_program(ast::NodePtr program);
 
     [[nodiscard]] std::shared_ptr<Environment> global_env() const { return _global; }
+    [[nodiscard]] std::weak_ptr<RuntimeLifetimeToken> weak_token() const noexcept
+    {
+        return _lifetime_token;
+    }
+    [[nodiscard]] std::shared_ptr<EnvironmentDomain> environment_domain() const noexcept
+    {
+        return _environment_domain;
+    }
 
     /// Public entry point for calling a closure — used by builtins.
     [[nodiscard]] EvalResult invoke(ClosureVal& fn, std::vector<Value> args);
     [[nodiscard]] EvalResult force_async(Value& value, SourceSpan span);
+    void shutdown_async();
 
   private:
+    void initialize_runtime();
+
     // ── Expression evaluation ─────────────────────────────────────────────────
     [[nodiscard]] EvalResult eval_block(ast::Block const&, Environment&);
     [[nodiscard]] EvalResult eval_let_decl(ast::LetDecl const&, Environment&);
@@ -188,6 +224,7 @@ class Evaluator
 
     // ── Module support ─────────────────────────────────────────────────────
     [[nodiscard]] EvalResult eval_import(ast::ImportDecl const&, Environment&);
+    [[nodiscard]] EvalResult clone_runtime_value(const Value& value, SourceSpan span) const;
 
     // ── Entity definition helpers ───────────────────────────────────────────
     struct EntityDefinitions
@@ -207,9 +244,15 @@ class Evaluator
     };
 
     DiagnosticEngine& _diag;
+    SharedExecutionLimits _limits;
+    std::shared_ptr<HostSession> _host;
+    std::shared_ptr<EnvironmentDomain> _environment_domain;
     std::shared_ptr<Environment> _global;
+    std::shared_ptr<RuntimeLifetimeToken> _owned_lifetime_token;
+    std::weak_ptr<RuntimeLifetimeToken> _lifetime_token;
     std::shared_ptr<ast::Node> _program_keepalive;
     ModuleRegistry* _module_reg{nullptr};
+    ModuleLoader* _module_loader{nullptr};
     mutable std::mutex _module_mutex;
     std::set<std::string> _module_exports;   ///< names exported by THIS module
     std::set<std::string> _module_internals; ///< names internal to THIS module's package

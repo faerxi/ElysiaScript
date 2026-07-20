@@ -1,21 +1,21 @@
 #include "builtins.hpp"
 
 #include "evaluator.hpp"
+#include "lang/module/module_runtime.hpp"
+#include "util/checked_integer.hpp"
 #include "value.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <map>
-#include <sys/wait.h>
+#include <optional>
+#include <sstream>
 #include <system_error>
-#include <unistd.h>
 
 namespace
 {
@@ -56,65 +56,72 @@ elysc::NativeCallResult io_error_result(std::string message, int64_t code = 1,
         make_io_error(std::move(message), code, std::move(path)));
 }
 
-elysc::Value path_error_value(const std::filesystem::path& path)
+elysc::NativeCallResult host_error_result(const elysc::HostError& error)
 {
-    return elysc::Value::from_path(path.string());
+    return io_error_result(error.message, error.code,
+                           error.path.empty() ? elysc::Value::nil()
+                                              : elysc::Value::from_path(error.path));
 }
 
-std::string shell_quote(const std::string& text)
+elysc::NativeCallResult fs_error_result(const elysc::platform::FsError& error)
 {
-    std::string quoted = "'";
-    for (char c : text)
-    {
-        if (c == '\'')
-        {
-            quoted += "'\\''";
-        }
-        else
-        {
-            quoted += c;
-        }
-    }
-    quoted += "'";
-    return quoted;
-}
-
-std::filesystem::path temp_stderr_path()
-{
-    static unsigned long counter = 0;
-    std::error_code error;
-    auto root = std::filesystem::temp_directory_path(error);
-    if (error)
-    {
-        root = "/tmp";
-    }
-    return root /
-           ("elysia_run_stderr_" + std::to_string(::getpid()) + "_" + std::to_string(counter++));
-}
-
-int64_t process_exit_code(int status)
-{
-    if (WIFEXITED(status))
-    {
-        return WEXITSTATUS(status);
-    }
-    if (WIFSIGNALED(status))
-    {
-        return 128 + WTERMSIG(status);
-    }
-    return status;
-}
-
-std::string read_text_file(const std::filesystem::path& path)
-{
-    std::ifstream input{path, std::ios::binary};
-    return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    return io_error_result(error.message, error.code,
+                           error.path.empty() ? elysc::Value::nil()
+                                              : elysc::Value::from_path(error.path));
 }
 
 } // namespace
 
 namespace elysc
 {
+
+namespace
+{
+
+NativeBindingFactory root_binding_factory(std::string symbol)
+{
+    return [symbol = std::move(symbol)](
+               Environment& root,
+               std::weak_ptr<RuntimeLifetimeToken>) -> std::expected<Value, std::string>
+    {
+        auto value = root.lookup(symbol);
+        if (!value)
+        {
+            return std::unexpected("native root has no binding '" + symbol + "'");
+        }
+        return std::move(*value);
+    };
+}
+
+void add_builtin_factories(NativeFactoryMap& factories, std::string_view module,
+                           std::initializer_list<std::string_view> symbols)
+{
+    for (const auto symbol : symbols)
+    {
+        auto name = std::string{symbol};
+        factories.emplace(IntrinsicKey{std::string{module}, name},
+                          root_binding_factory(std::move(name)));
+    }
+}
+
+} // namespace
+
+void register_builtin_factories(NativeFactoryMap& factories)
+{
+    add_builtin_factories(factories, "Core",
+                          {"print",       "println", "toString",   "toInt",    "toFloat",
+                           "sqrt",        "abs",     "pow",        "count",    "at",
+                           "first",       "last",    "append",     "length",   "toUpperCase",
+                           "toLowerCase", "isInt",   "isFloat",    "isString", "isBool",
+                           "isList",      "isDict",  "isFunction", "isNil"});
+    add_builtin_factories(factories, "OS",
+                          {"env", "envOr", "processResult", "ioError", "failIO", "pwd", "exists",
+                           "isFile", "isDir", "ls", "cat", "mkdir", "cd", "run", "grep"});
+    add_builtin_factories(factories, "OS.Shell", {"run", "grep"});
+    add_builtin_factories(factories, "Collections.Query",
+                          {"filter", "map", "flatMap", "reduce", "sort", "sortBy", "groupBy", "zip",
+                           "take", "drop", "collect", "count", "first", "last", "forEach"});
+}
 
 static void define_native_function_entity(Environment& env, std::string name,
                                           std::move_only_function<Value(std::vector<Value>)> fn)
@@ -139,24 +146,68 @@ static void define_native_function_entity(Environment& env, std::string name,
     env.define_value_entity(binding_name, Value::from_closure(std::move(cv)));
 }
 
-// Helper: call a closure value (native or interpreted)
-static Value call_fn(Evaluator& ev, Value& fn_val, std::vector<Value> args)
+static ActiveRuntimeCall acquire_runtime(std::weak_ptr<RuntimeLifetimeToken> token)
+{
+    auto lifetime = token.lock();
+    return lifetime ? lifetime->try_acquire() : ActiveRuntimeCall{};
+}
+
+// Helper: call a closure value (native or interpreted).
+static NativeCallResult call_fn(Evaluator& ev, Value& fn_val, std::vector<Value> args)
 {
     if (fn_val.kind() != ValueKind::Closure)
     {
-        return Value::nil();
+        return NativeCallResult::value(Value::nil());
     }
     ClosureVal& fn = fn_val.as_closure();
     auto res = ev.invoke(fn, std::move(args));
     if (res)
     {
-        return std::move(*res);
+        return NativeCallResult::value(std::move(*res));
     }
-    return Value::nil();
+    if (auto* error = std::get_if<RuntimeError>(&res.error()))
+    {
+        return NativeCallResult::runtime_error(error->message, error->span);
+    }
+    if (auto* thrown = std::get_if<ThrowSignal>(&res.error()))
+    {
+        return NativeCallResult::throw_value(std::move(thrown->error));
+    }
+    return NativeCallResult::runtime_error("invalid control flow from native callback");
 }
 
-void register_builtins(Environment& env, Evaluator& ev)
+static NativeCallResult stable_sort_with_callback(std::vector<Value>& values, Evaluator& evaluator,
+                                                  Value& comparator)
 {
+    for (std::size_t index = 1; index < values.size(); ++index)
+    {
+        Value current = std::move(values[index]);
+        std::size_t insertion = index;
+        while (insertion > 0)
+        {
+            auto result = call_fn(evaluator, comparator, {current, values[insertion - 1]});
+            if (result.kind() != NativeCallResult::Kind::Value)
+            {
+                return result;
+            }
+            if (!result.value().is_truthy())
+            {
+                break;
+            }
+            values[insertion] = std::move(values[insertion - 1]);
+            --insertion;
+        }
+        values[insertion] = std::move(current);
+    }
+    return NativeCallResult::value(Value::nil());
+}
+
+void register_builtins(Environment& env, std::weak_ptr<RuntimeLifetimeToken> token,
+                       std::shared_ptr<HostSession> host, SharedExecutionLimits limits)
+{
+    host = host ? std::move(host) : HostSession::deny_all();
+    limits = limits ? std::move(limits) : default_execution_limits();
+
     // ── I/O ──────────────────────────────────────────────────────────────────
     define_native_function_entity(env, "print",
                                   [](std::vector<Value> args) -> Value
@@ -197,36 +248,38 @@ void register_builtins(Environment& env, Evaluator& ev)
                                       return Value::from_string(args[0].to_display());
                                   });
 
-    define_native_function_entity(env, "toInt",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty())
-                                      {
-                                          return Value::nil();
-                                      }
-                                      if (args[0].kind() == ValueKind::Int)
-                                      {
-                                          return args[0];
-                                      }
-                                      if (args[0].kind() == ValueKind::Float)
-                                      {
-                                          return Value::from_int(static_cast<int64_t>(args[0].as_float()));
-                                      }
-                                      if (args[0].kind() == ValueKind::String)
-                                      {
-                                          try
-                                          {
-                                              return Value::from_int(std::stoll(args[0].as_string()));
-                                          }
-                                          catch (...)
-                                          {
-                                              return Value::nil();
-                                          }
-                                      }
-                                      return Value::nil();
-                                  });
+    define_native_function_entity(
+        env, "toInt",
+        [](std::vector<Value> args) -> Value
+        {
+            if (args.empty())
+            {
+                return Value::nil();
+            }
+            if (args[0].kind() == ValueKind::Int)
+            {
+                return args[0];
+            }
+            if (args[0].kind() == ValueKind::Float)
+            {
+                return Value::from_int(static_cast<int64_t>(args[0].as_float()));
+            }
+            if (args[0].kind() == ValueKind::String)
+            {
+                try
+                {
+                    return Value::from_int(std::stoll(args[0].as_string()));
+                }
+                catch (...)
+                {
+                    return Value::nil();
+                }
+            }
+            return Value::nil();
+        });
 
-    define_native_function_entity(env, "toFloat",
+    define_native_function_entity(
+        env, "toFloat",
         [](std::vector<Value> args) -> Value
         {
             if (args.empty())
@@ -268,23 +321,34 @@ void register_builtins(Environment& env, Evaluator& ev)
                                                      : static_cast<double>(args[0].as_int());
                                       return Value::from_float(std::sqrt(v));
                                   });
-    define_native_function_entity(env, "abs",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty())
-                                      {
-                                          return Value::nil();
-                                      }
-                                      if (args[0].kind() == ValueKind::Int)
-                                      {
-                                          return Value::from_int(std::abs(args[0].as_int()));
-                                      }
-                                      if (args[0].kind() == ValueKind::Float)
-                                      {
-                                          return Value::from_float(std::abs(args[0].as_float()));
-                                      }
-                                      return Value::nil();
-                                  });
+    define_native_result_function_entity(
+        env, "abs",
+        [](std::vector<Value> args) -> NativeCallResult
+        {
+            if (args.empty())
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            if (args[0].kind() == ValueKind::Int)
+            {
+                auto value = args[0].as_int();
+                if (value < 0)
+                {
+                    auto magnitude = checked_negate(value);
+                    if (!magnitude)
+                    {
+                        return NativeCallResult::runtime_error("integer overflow");
+                    }
+                    value = *magnitude;
+                }
+                return NativeCallResult::value(Value::from_int(value));
+            }
+            if (args[0].kind() == ValueKind::Float)
+            {
+                return NativeCallResult::value(Value::from_float(std::abs(args[0].as_float())));
+            }
+            return NativeCallResult::value(Value::nil());
+        });
     define_native_function_entity(env, "pow",
                                   [](std::vector<Value> args) -> Value
                                   {
@@ -392,139 +456,195 @@ void register_builtins(Environment& env, Evaluator& ev)
                                       return Value::from_list(std::move(elems));
                                   });
 
-    define_native_function_entity(env, "filter",
-                                  [&ev](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.size() < 2 || args[0].kind() != ValueKind::List)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      if (args[1].kind() != ValueKind::Closure)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      std::vector<Value> out;
-                                      for (const auto& elem : args[0].as_list())
-                                      {
-                                          Value res = call_fn(ev, args[1], {elem});
-                                          if (res.is_truthy())
-                                          {
-                                              out.push_back(elem);
-                                          }
-                                      }
-                                      return Value::from_list(std::move(out));
-                                  });
+    define_native_result_function_entity(
+        env, "filter",
+        [token](std::vector<Value> args) -> NativeCallResult
+        {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
+            if (args.size() < 2 || args[0].kind() != ValueKind::List ||
+                args[1].kind() != ValueKind::Closure)
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            std::vector<Value> out;
+            for (const auto& elem : args[0].as_list())
+            {
+                auto result = call_fn(*active.evaluator(), args[1], {elem});
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
+                if (result.value().is_truthy())
+                {
+                    out.push_back(elem);
+                }
+            }
+            return NativeCallResult::value(Value::from_list(std::move(out)));
+        });
 
-    define_native_function_entity(env, "map",
-                                  [&ev](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.size() < 2 || args[0].kind() != ValueKind::List)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      if (args[1].kind() != ValueKind::Closure)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      std::vector<Value> out;
-                                      out.reserve(args[0].as_list().size());
-                                      for (const auto& elem : args[0].as_list())
-                                      {
-                                          out.push_back(call_fn(ev, args[1], {elem}));
-                                      }
-                                      return Value::from_list(std::move(out));
-                                  });
+    define_native_result_function_entity(
+        env, "map",
+        [token](std::vector<Value> args) -> NativeCallResult
+        {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
+            if (args.size() < 2 || args[0].kind() != ValueKind::List ||
+                args[1].kind() != ValueKind::Closure)
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            std::vector<Value> out;
+            out.reserve(args[0].as_list().size());
+            for (const auto& elem : args[0].as_list())
+            {
+                auto result = call_fn(*active.evaluator(), args[1], {elem});
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
+                out.push_back(std::move(result.value()));
+            }
+            return NativeCallResult::value(Value::from_list(std::move(out)));
+        });
 
-    define_native_function_entity(env, "reduce",
-                                  [&ev](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.size() < 3 || args[0].kind() != ValueKind::List)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      if (args[2].kind() != ValueKind::Closure)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      Value acc = args[1];
-                                      for (const auto& elem : args[0].as_list())
-                                      {
-                                          acc = call_fn(ev, args[2], {acc, elem});
-                                      }
-                                      return acc;
-                                  });
+    define_native_result_function_entity(
+        env, "reduce",
+        [token](std::vector<Value> args) -> NativeCallResult
+        {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
+            if (args.size() < 3 || args[0].kind() != ValueKind::List ||
+                args[2].kind() != ValueKind::Closure)
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            Value acc = args[1];
+            for (const auto& elem : args[0].as_list())
+            {
+                auto result = call_fn(*active.evaluator(), args[2], {acc, elem});
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
+                acc = std::move(result.value());
+            }
+            return NativeCallResult::value(std::move(acc));
+        });
 
-    define_native_function_entity(env, "collect",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      // Materialise a range into a list
-                                      if (args.empty())
-                                      {
-                                          return Value::from_list({});
-                                      }
-                                      if (args[0].kind() == ValueKind::Range)
-                                      {
-                                          const auto& r = args[0].as_range();
-                                          if (!r.start || !r.end)
-                                          {
-                                              return Value::from_list({});
-                                          } // infinite — refuse
-                                          std::vector<Value> out;
-                                          int64_t s = *r.start;
-                                          int64_t e = r.inclusive ? *r.end : *r.end - 1;
-                                          for (int64_t i = s; i <= e; ++i)
-                                          {
-                                              out.push_back(Value::from_int(i));
-                                          }
-                                          return Value::from_list(std::move(out));
-                                      }
-                                      if (args[0].kind() == ValueKind::List)
-                                      {
-                                          return args[0];
-                                      }
-                                      return Value::from_list({});
-                                  });
+    define_native_result_function_entity(
+        env, "collect",
+        [limits](std::vector<Value> args) -> NativeCallResult
+        {
+            if (args.empty())
+            {
+                return NativeCallResult::value(Value::from_list({}));
+            }
+            if (args[0].kind() == ValueKind::Range)
+            {
+                const auto& range = args[0].as_range();
+                if (!range.start || !range.end || *range.start > *range.end)
+                {
+                    return NativeCallResult::value(Value::from_list({}));
+                }
+                const auto difference =
+                    static_cast<uint64_t>(*range.end) - static_cast<uint64_t>(*range.start);
+                if ((range.inclusive && difference == std::numeric_limits<uint64_t>::max()) ||
+                    difference + (range.inclusive ? 1U : 0U) > limits->collection_elements)
+                {
+                    return NativeCallResult::runtime_error("collection element limit exceeded");
+                }
+                const auto count =
+                    static_cast<std::size_t>(difference + (range.inclusive ? 1U : 0U));
+                std::vector<Value> out;
+                out.reserve(count);
+                int64_t current = *range.start;
+                while (current < *range.end)
+                {
+                    out.push_back(Value::from_int(current));
+                    ++current;
+                }
+                if (range.inclusive)
+                {
+                    out.push_back(Value::from_int(*range.end));
+                }
+                return NativeCallResult::value(Value::from_list(std::move(out)));
+            }
+            if (args[0].kind() == ValueKind::List)
+            {
+                if (args[0].as_list().size() > limits->collection_elements)
+                {
+                    return NativeCallResult::runtime_error("collection element limit exceeded");
+                }
+                return NativeCallResult::value(std::move(args[0]));
+            }
+            return NativeCallResult::value(Value::from_list({}));
+        });
 
-    define_native_function_entity(env, "flatMap",
-                                  [&ev](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.size() < 2 || args[0].kind() != ValueKind::List ||
-                                          args[1].kind() != ValueKind::Closure)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      std::vector<Value> out;
-                                      for (const auto& elem : args[0].as_list())
-                                      {
-                                          Value mapped = call_fn(ev, args[1], {elem});
-                                          if (mapped.kind() == ValueKind::List)
-                                          {
-                                              for (const auto& inner : mapped.as_list())
-                                              {
-                                                  out.push_back(inner);
-                                              }
-                                          }
-                                      }
-                                      return Value::from_list(std::move(out));
-                                  });
+    define_native_result_function_entity(
+        env, "flatMap",
+        [token](std::vector<Value> args) -> NativeCallResult
+        {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
+            if (args.size() < 2 || args[0].kind() != ValueKind::List ||
+                args[1].kind() != ValueKind::Closure)
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            std::vector<Value> out;
+            for (const auto& elem : args[0].as_list())
+            {
+                auto result = call_fn(*active.evaluator(), args[1], {elem});
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
+                auto& mapped = result.value();
+                if (mapped.kind() == ValueKind::List)
+                {
+                    for (const auto& inner : mapped.as_list())
+                    {
+                        out.push_back(inner);
+                    }
+                }
+            }
+            return NativeCallResult::value(Value::from_list(std::move(out)));
+        });
 
-    define_native_function_entity(
+    define_native_result_function_entity(
         env, "sort",
-        [&ev](std::vector<Value> args) -> Value
+        [token](std::vector<Value> args) -> NativeCallResult
         {
             if (args.empty() || args[0].kind() != ValueKind::List)
             {
-                return Value::nil();
+                return NativeCallResult::value(Value::nil());
             }
             auto elems = args[0].as_list();
             if (args.size() > 1 && args[1].kind() == ValueKind::Closure)
             {
-                std::stable_sort(elems.begin(), elems.end(),
-                                 [&](const Value& lhs, const Value& rhs)
-                                 {
-                                     Value comparator = args[1];
-                                     return call_fn(ev, comparator, {lhs, rhs}).is_truthy();
-                                 });
+                auto active = acquire_runtime(token);
+                if (!active)
+                {
+                    return NativeCallResult::runtime_error("module runtime is closed");
+                }
+                auto result = stable_sort_with_callback(elems, *active.evaluator(), args[1]);
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
             }
             else
             {
@@ -536,45 +656,74 @@ void register_builtins(Environment& env, Evaluator& ev)
                                             ordering < 0;
                                  });
             }
-            return Value::from_list(std::move(elems));
+            return NativeCallResult::value(Value::from_list(std::move(elems)));
         });
 
-    define_native_function_entity(
+    define_native_result_function_entity(
         env, "sortBy",
-        [&ev](std::vector<Value> args) -> Value
+        [token](std::vector<Value> args) -> NativeCallResult
         {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
             if (args.size() < 2 || args[0].kind() != ValueKind::List ||
                 args[1].kind() != ValueKind::Closure)
             {
-                return Value::nil();
+                return NativeCallResult::value(Value::nil());
             }
-            auto elems = args[0].as_list();
-            std::stable_sort(elems.begin(), elems.end(),
-                             [&](const Value& lhs, const Value& rhs)
+            std::vector<std::pair<Value, Value>> keyed;
+            keyed.reserve(args[0].as_list().size());
+            for (const auto& element : args[0].as_list())
+            {
+                auto key = call_fn(*active.evaluator(), args[1], {element});
+                if (key.kind() != NativeCallResult::Kind::Value)
+                {
+                    return key;
+                }
+                keyed.emplace_back(element, std::move(key.value()));
+            }
+            std::stable_sort(keyed.begin(), keyed.end(),
+                             [](const auto& lhs, const auto& rhs)
                              {
-                                 Value key_fn = args[1];
-                                 Value lhs_key = call_fn(ev, key_fn, {lhs});
-                                 Value rhs_key = call_fn(ev, key_fn, {rhs});
-                                 auto ordering = lhs_key <=> rhs_key;
+                                 auto ordering = lhs.second <=> rhs.second;
                                  return ordering != std::partial_ordering::unordered &&
                                         ordering < 0;
                              });
-            return Value::from_list(std::move(elems));
+            std::vector<Value> elems;
+            elems.reserve(keyed.size());
+            for (auto& [element, key] : keyed)
+            {
+                (void)key;
+                elems.push_back(std::move(element));
+            }
+            return NativeCallResult::value(Value::from_list(std::move(elems)));
         });
 
-    define_native_function_entity(
+    define_native_result_function_entity(
         env, "groupBy",
-        [&ev](std::vector<Value> args) -> Value
+        [token](std::vector<Value> args) -> NativeCallResult
         {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
             if (args.size() < 2 || args[0].kind() != ValueKind::List ||
                 args[1].kind() != ValueKind::Closure)
             {
-                return Value::nil();
+                return NativeCallResult::value(Value::nil());
             }
             std::vector<std::pair<Value, std::vector<Value>>> groups;
             for (const auto& elem : args[0].as_list())
             {
-                Value key = call_fn(ev, args[1], {elem});
+                auto result = call_fn(*active.evaluator(), args[1], {elem});
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
+                Value key = std::move(result.value());
                 auto it = std::find_if(groups.begin(), groups.end(),
                                        [&](const auto& group) { return group.first == key; });
                 if (it == groups.end())
@@ -596,7 +745,7 @@ void register_builtins(Environment& env, Evaluator& ev)
                     {"values", Value::from_list(std::move(group.second))},
                 }));
             }
-            return Value::from_list(std::move(out));
+            return NativeCallResult::value(Value::from_list(std::move(out)));
         });
 
     define_native_function_entity(env, "zip",
@@ -651,20 +800,30 @@ void register_builtins(Environment& env, Evaluator& ev)
             return Value::from_list(std::vector<Value>{begin, elems.end()});
         });
 
-    define_native_function_entity(env, "forEach",
-                                  [&ev](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.size() < 2 || args[0].kind() != ValueKind::List ||
-                                          args[1].kind() != ValueKind::Closure)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      for (const auto& elem : args[0].as_list())
-                                      {
-                                          call_fn(ev, args[1], {elem});
-                                      }
-                                      return Value::nil();
-                                  });
+    define_native_result_function_entity(
+        env, "forEach",
+        [token](std::vector<Value> args) -> NativeCallResult
+        {
+            auto active = acquire_runtime(token);
+            if (!active)
+            {
+                return NativeCallResult::runtime_error("module runtime is closed");
+            }
+            if (args.size() < 2 || args[0].kind() != ValueKind::List ||
+                args[1].kind() != ValueKind::Closure)
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            for (const auto& elem : args[0].as_list())
+            {
+                auto result = call_fn(*active.evaluator(), args[1], {elem});
+                if (result.kind() != NativeCallResult::Kind::Value)
+                {
+                    return result;
+                }
+            }
+            return NativeCallResult::value(Value::nil());
+        });
 
     // ── String ────────────────────────────────────────────────────────────────
     define_native_function_entity(env, "length",
@@ -715,36 +874,41 @@ void register_builtins(Environment& env, Evaluator& ev)
                                   });
 
     // ── Environment ──────────────────────────────────────────────────────────
-    define_native_function_entity(env, "env",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty() || args[0].kind() != ValueKind::String)
-                                      {
-                                          return Value::nil();
-                                      }
-                                      const char* value = std::getenv(args[0].as_string().c_str());
-                                      return value ? Value::from_string(value) : Value::nil();
-                                  });
+    define_native_result_function_entity(
+        env, "env",
+        [host](std::vector<Value> args) -> NativeCallResult
+        {
+            if (args.empty() || args[0].kind() != ValueKind::String)
+            {
+                return NativeCallResult::value(Value::nil());
+            }
+            auto value = host->environment(args[0].as_string());
+            if (!value)
+            {
+                return host_error_result(value.error());
+            }
+            return NativeCallResult::value(*value ? Value::from_string(**value) : Value::nil());
+        });
 
-    define_native_function_entity(env, "envOr",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty() || args[0].kind() != ValueKind::String)
-                                      {
-                                          return args.size() > 1 &&
-                                                         args[1].kind() == ValueKind::String
-                                                     ? args[1]
-                                                     : Value::from_string("");
-                                      }
-                                      const char* value = std::getenv(args[0].as_string().c_str());
-                                      if (value)
-                                      {
-                                          return Value::from_string(value);
-                                      }
-                                      return args.size() > 1 && args[1].kind() == ValueKind::String
-                                                 ? args[1]
-                                                 : Value::from_string("");
-                                  });
+    define_native_result_function_entity(
+        env, "envOr",
+        [host](std::vector<Value> args) -> NativeCallResult
+        {
+            Value fallback = args.size() > 1 && args[1].kind() == ValueKind::String
+                                 ? args[1]
+                                 : Value::from_string("");
+            if (args.empty() || args[0].kind() != ValueKind::String)
+            {
+                return NativeCallResult::value(std::move(fallback));
+            }
+            auto value = host->environment(args[0].as_string());
+            if (!value)
+            {
+                return host_error_result(value.error());
+            }
+            return NativeCallResult::value(*value ? Value::from_string(**value)
+                                                  : std::move(fallback));
+        });
 
     // ── OS result/error shapes ───────────────────────────────────────────────
     define_native_function_entity(env, "processResult",
@@ -806,111 +970,105 @@ void register_builtins(Environment& env, Evaluator& ev)
     // ── Process execution ──────────────────────────────────────────────────
     define_native_result_function_entity(
         env, "run",
-        [](std::vector<Value> args) -> NativeCallResult
+        [host](std::vector<Value> args) -> NativeCallResult
         {
             if (args.empty() || args[0].kind() != ValueKind::String)
             {
                 return io_error_result("run expects a command string");
             }
 
-            auto stderr_path = temp_stderr_path();
-            auto command =
-                "{ " + args[0].as_string() + "; } 2> " + shell_quote(stderr_path.string());
-            FILE* pipe = ::popen(command.c_str(), "r");
-            if (!pipe)
+            auto result = host->run_shell(args[0].as_string());
+            if (!result)
             {
-                return io_error_result("failed to start process");
-            }
-
-            std::string stdout_text;
-            std::array<char, 4096> buffer{};
-            while (std::size_t n = std::fread(buffer.data(), 1, buffer.size(), pipe))
-            {
-                stdout_text.append(buffer.data(), n);
-            }
-            int status = ::pclose(pipe);
-            auto stderr_text = read_text_file(stderr_path);
-
-            std::error_code remove_error;
-            std::filesystem::remove(stderr_path, remove_error);
-
-            if (status == -1)
-            {
-                return io_error_result("failed to collect process result");
+                return host_error_result(result.error());
             }
             return NativeCallResult::value(make_process_result(
-                std::move(stdout_text), std::move(stderr_text), process_exit_code(status)));
+                std::move(result->stdout_text), std::move(result->stderr_text), result->exit_code));
         });
 
     // ── Filesystem queries ──────────────────────────────────────────────────
     define_native_result_function_entity(
         env, "pwd",
-        [](std::vector<Value>) -> NativeCallResult
+        [host](std::vector<Value>) -> NativeCallResult
         {
-            std::error_code error;
-            auto current = std::filesystem::current_path(error);
-            if (error)
+            auto filesystem = host->filesystem();
+            if (!filesystem)
             {
-                return io_error_result(error.message(), error.value());
+                return io_error_result("filesystem root unavailable");
             }
-            return NativeCallResult::value(Value::from_path(current.string()));
+            auto current = filesystem->pwd();
+            if (!current)
+            {
+                return fs_error_result(current.error());
+            }
+            return NativeCallResult::value(Value::from_path(std::move(*current)));
         });
 
-    define_native_function_entity(env, "exists",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty())
-                                      {
-                                          return Value::from_bool(false);
-                                      }
-                                      auto path = path_from_value(args[0]);
-                                      if (!path)
-                                      {
-                                          return Value::from_bool(false);
-                                      }
-                                      std::error_code error;
-                                      return Value::from_bool(
-                                          std::filesystem::exists(*path, error));
-                                  });
+    auto file_kind =
+        [host](std::vector<Value> args) -> std::expected<platform::FileKind, NativeCallResult>
+    {
+        if (args.empty())
+        {
+            return platform::FileKind::Missing;
+        }
+        auto path = path_from_value(args[0]);
+        if (!path)
+        {
+            return platform::FileKind::Missing;
+        }
+        auto filesystem = host->filesystem();
+        if (!filesystem)
+        {
+            return std::unexpected(io_error_result("filesystem root unavailable"));
+        }
+        auto kind = filesystem->kind(path->string());
+        if (!kind)
+        {
+            return std::unexpected(fs_error_result(kind.error()));
+        }
+        return *kind;
+    };
 
-    define_native_function_entity(env, "isFile",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty())
-                                      {
-                                          return Value::from_bool(false);
-                                      }
-                                      auto path = path_from_value(args[0]);
-                                      if (!path)
-                                      {
-                                          return Value::from_bool(false);
-                                      }
-                                      std::error_code error;
-                                      return Value::from_bool(
-                                          std::filesystem::is_regular_file(*path, error));
-                                  });
+    define_native_result_function_entity(
+        env, "exists",
+        [file_kind](std::vector<Value> args) -> NativeCallResult
+        {
+            auto kind = file_kind(std::move(args));
+            if (!kind)
+            {
+                return std::move(kind.error());
+            }
+            return NativeCallResult::value(Value::from_bool(*kind != platform::FileKind::Missing));
+        });
 
-    define_native_function_entity(env, "isDir",
-                                  [](std::vector<Value> args) -> Value
-                                  {
-                                      if (args.empty())
-                                      {
-                                          return Value::from_bool(false);
-                                      }
-                                      auto path = path_from_value(args[0]);
-                                      if (!path)
-                                      {
-                                          return Value::from_bool(false);
-                                      }
-                                      std::error_code error;
-                                      return Value::from_bool(
-                                          std::filesystem::is_directory(*path, error));
-                                  });
+    define_native_result_function_entity(
+        env, "isFile",
+        [file_kind](std::vector<Value> args) -> NativeCallResult
+        {
+            auto kind = file_kind(std::move(args));
+            if (!kind)
+            {
+                return std::move(kind.error());
+            }
+            return NativeCallResult::value(Value::from_bool(*kind == platform::FileKind::Regular));
+        });
+
+    define_native_result_function_entity(env, "isDir",
+                                         [file_kind](std::vector<Value> args) -> NativeCallResult
+                                         {
+                                             auto kind = file_kind(std::move(args));
+                                             if (!kind)
+                                             {
+                                                 return std::move(kind.error());
+                                             }
+                                             return NativeCallResult::value(Value::from_bool(
+                                                 *kind == platform::FileKind::Directory));
+                                         });
 
     // ── Filesystem effects ─────────────────────────────────────────────────
     define_native_result_function_entity(
         env, "ls",
-        [](std::vector<Value> args) -> NativeCallResult
+        [host, limits](std::vector<Value> args) -> NativeCallResult
         {
             if (args.empty())
             {
@@ -922,31 +1080,28 @@ void register_builtins(Environment& env, Evaluator& ev)
                 return io_error_result("ls expects a path");
             }
 
-            std::error_code error;
-            std::filesystem::directory_iterator it{*path, error};
-            if (error)
+            auto filesystem = host->filesystem();
+            if (!filesystem)
             {
-                return io_error_result(error.message(), error.value(), path_error_value(*path));
+                return io_error_result("filesystem root unavailable");
             }
-
+            auto listing = filesystem->list(path->string(), limits->directory_entries);
+            if (!listing)
+            {
+                return fs_error_result(listing.error());
+            }
             std::vector<Value> entries;
-            std::filesystem::directory_iterator end;
-            for (; it != end; it.increment(error))
+            entries.reserve(listing->size());
+            for (const auto& entry : *listing)
             {
-                entries.push_back(Value::from_path(it->path().string()));
+                entries.push_back(Value::from_path(entry));
             }
-            if (error)
-            {
-                return io_error_result(error.message(), error.value(), path_error_value(*path));
-            }
-            std::sort(entries.begin(), entries.end(), [](const Value& lhs, const Value& rhs)
-                      { return lhs.as_string() < rhs.as_string(); });
             return NativeCallResult::value(Value::from_list(std::move(entries)));
         });
 
     define_native_result_function_entity(
         env, "cat",
-        [](std::vector<Value> args) -> NativeCallResult
+        [host, limits](std::vector<Value> args) -> NativeCallResult
         {
             const std::vector<Value>* paths = &args;
             if (args.size() == 1 && args[0].kind() == ValueKind::List)
@@ -954,7 +1109,13 @@ void register_builtins(Environment& env, Evaluator& ev)
                 paths = &args[0].as_list();
             }
 
-            std::string contents;
+            auto filesystem = host->filesystem();
+            if (!filesystem)
+            {
+                return io_error_result("filesystem root unavailable");
+            }
+            std::vector<std::string> filenames;
+            filenames.reserve(paths->size());
             for (const auto& arg : *paths)
             {
                 auto path = path_from_value(arg);
@@ -962,20 +1123,19 @@ void register_builtins(Environment& env, Evaluator& ev)
                 {
                     return io_error_result("cat expects path arguments");
                 }
-                std::ifstream input{*path, std::ios::binary};
-                if (!input)
-                {
-                    return io_error_result("failed to read file", 1, path_error_value(*path));
-                }
-                contents.append(std::istreambuf_iterator<char>{input},
-                                std::istreambuf_iterator<char>{});
+                filenames.push_back(path->string());
             }
-            return NativeCallResult::value(Value::from_string(std::move(contents)));
+            auto contents = filesystem->read_files(filenames, limits->content_bytes);
+            if (!contents)
+            {
+                return fs_error_result(contents.error());
+            }
+            return NativeCallResult::value(Value::from_string(std::move(*contents)));
         });
 
     define_native_result_function_entity(
         env, "grep",
-        [](std::vector<Value> args) -> NativeCallResult
+        [host, limits](std::vector<Value> args) -> NativeCallResult
         {
             if (args.size() < 2 || args[0].kind() != ValueKind::String)
             {
@@ -987,19 +1147,29 @@ void register_builtins(Environment& env, Evaluator& ev)
                 return io_error_result("grep expects a pattern string and path");
             }
 
-            std::ifstream input{*path};
-            if (!input)
+            auto filesystem = host->filesystem();
+            if (!filesystem)
             {
-                return io_error_result("failed to read file", 1, path_error_value(*path));
+                return io_error_result("filesystem root unavailable");
+            }
+            auto contents = filesystem->read_files({path->string()}, limits->content_bytes);
+            if (!contents)
+            {
+                return fs_error_result(contents.error());
             }
 
             std::vector<Value> lines;
             const auto& pattern = args[0].as_string();
+            std::istringstream input{*contents};
             std::string line;
             while (std::getline(input, line))
             {
                 if (line.find(pattern) != std::string::npos)
                 {
+                    if (lines.size() >= limits->collection_elements)
+                    {
+                        return NativeCallResult::runtime_error("collection element limit exceeded");
+                    }
                     lines.push_back(Value::from_string(line));
                 }
             }
@@ -1008,7 +1178,7 @@ void register_builtins(Environment& env, Evaluator& ev)
 
     define_native_result_function_entity(
         env, "mkdir",
-        [](std::vector<Value> args) -> NativeCallResult
+        [host](std::vector<Value> args) -> NativeCallResult
         {
             if (args.empty())
             {
@@ -1022,25 +1192,22 @@ void register_builtins(Environment& env, Evaluator& ev)
             bool recursive =
                 args.size() > 1 && args[1].kind() == ValueKind::Bool && args[1].as_bool();
 
-            std::error_code error;
-            if (recursive)
+            auto filesystem = host->filesystem();
+            if (!filesystem)
             {
-                std::filesystem::create_directories(*path, error);
+                return io_error_result("filesystem root unavailable");
             }
-            else
+            auto created = filesystem->make_directory(path->string(), recursive);
+            if (!created)
             {
-                std::filesystem::create_directory(*path, error);
+                return fs_error_result(created.error());
             }
-            if (error)
-            {
-                return io_error_result(error.message(), error.value(), path_error_value(*path));
-            }
-            return NativeCallResult::value(Value::from_path(path->string()));
+            return NativeCallResult::value(Value::from_path(std::move(*created)));
         });
 
     define_native_result_function_entity(
         env, "cd",
-        [](std::vector<Value> args) -> NativeCallResult
+        [host](std::vector<Value> args) -> NativeCallResult
         {
             if (args.empty())
             {
@@ -1052,18 +1219,17 @@ void register_builtins(Environment& env, Evaluator& ev)
                 return io_error_result("cd expects a path");
             }
 
-            std::error_code error;
-            auto previous = std::filesystem::current_path(error);
-            if (error)
+            auto filesystem = host->filesystem();
+            if (!filesystem)
             {
-                return io_error_result(error.message(), error.value());
+                return io_error_result("filesystem root unavailable");
             }
-            std::filesystem::current_path(*path, error);
-            if (error)
+            auto previous = filesystem->change_directory(path->string());
+            if (!previous)
             {
-                return io_error_result(error.message(), error.value(), path_error_value(*path));
+                return fs_error_result(previous.error());
             }
-            return NativeCallResult::value(Value::from_path(previous.string()));
+            return NativeCallResult::value(Value::from_path(std::move(*previous)));
         });
 
     // ── Type predicates ───────────────────────────────────────────────────────
@@ -1084,6 +1250,12 @@ void register_builtins(Environment& env, Evaluator& ev)
     define_native_function_entity(
         env, "isList", [](std::vector<Value> args) -> Value
         { return Value::from_bool(!args.empty() && args[0].kind() == ValueKind::List); });
+    define_native_function_entity(
+        env, "isDict", [](std::vector<Value> args) -> Value
+        { return Value::from_bool(!args.empty() && args[0].kind() == ValueKind::Dict); });
+    define_native_function_entity(
+        env, "isFunction", [](std::vector<Value> args) -> Value
+        { return Value::from_bool(!args.empty() && args[0].kind() == ValueKind::Closure); });
 }
 
 } // namespace elysc

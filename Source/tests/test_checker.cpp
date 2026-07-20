@@ -1,17 +1,54 @@
 #include "diag/diagnostic.hpp"
 #include "diag/source_manager.hpp"
 #include "lang/checker/checker.hpp"
+#include "lang/eval/evaluator.hpp"
+#include "lang/eval/intrinsic_registry.hpp"
 #include "lang/eval/value.hpp"
 #include "lang/lexer/lexer.hpp"
 #include "lang/meta/dsl_expander.hpp"
+#include "lang/module/module_loader.hpp"
 #include "lang/module/module_registry.hpp"
 #include "lang/parser/parser.hpp"
+#include "support/temp_module_graph.hpp"
 
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <set>
 
 using namespace elysc;
+
+TEST(CheckerSupport, TempModuleGraphUsesUniqueOwnedRoot)
+{
+    const auto stale_root = std::filesystem::temp_directory_path() /
+                            ("elysc_fixture_smoke_" + std::to_string(::getpid()) + "_0");
+    std::filesystem::create_directory(stale_root);
+
+    std::filesystem::path first_root;
+    {
+        test::TempModuleGraph first{"fixture_smoke"};
+        test::TempModuleGraph second{"fixture_smoke"};
+        first_root = first.root();
+        EXPECT_NE(first.root(), stale_root);
+        EXPECT_NE(first.root(), second.root());
+        first.write("App.Core", "module App.Core\n");
+        EXPECT_TRUE(std::filesystem::exists(first.root() / "App" / "Core.ely"));
+        EXPECT_FALSE(std::filesystem::exists(second.root() / "App" / "Core.ely"));
+    }
+
+    EXPECT_FALSE(std::filesystem::exists(first_root));
+    EXPECT_TRUE(std::filesystem::exists(stale_root));
+    std::error_code error;
+    std::filesystem::remove_all(stale_root, error);
+}
+
+static ast::NodePtr parse_macro_test_program(std::string_view source, DiagnosticEngine& diag)
+{
+    SourceManager manager{std::string{source}, "<macro-test>"};
+    Lexer lexer{manager, diag};
+    Parser parser{lexer, diag};
+    return parser.parse_program();
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -50,6 +87,23 @@ static bool check_err(std::string_view src)
     h.run();
     EXPECT_TRUE(h.has_errors()) << "expected type error for: " << src;
     return h.has_errors();
+}
+
+static bool check_err_with_limits(std::string_view src, SharedExecutionLimits limits)
+{
+    SourceManager sm{std::string{src}, "<input>", limits};
+    DiagnosticEngine diag{limits};
+    Lexer lex{sm, diag};
+    Parser p{lex, diag, limits};
+    auto prog = p.parse_program();
+    if (!diag.has_errors())
+    {
+        TypeChecker checker{diag, limits};
+        const bool checked = checker.check(prog);
+        (void)checked;
+    }
+    EXPECT_TRUE(diag.has_errors()) << "expected type error for: " << src;
+    return diag.has_errors();
 }
 
 static bool check_ok_with_std_modules(std::string_view src)
@@ -140,14 +194,8 @@ static bool check_ok_with_core_export(std::string_view src)
 
 static bool check_with_module_file(std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_checker_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    test::TempModuleGraph files{"checker_import_file"};
+    files.write("App.Core", module_src);
 
     SourceManager sm{std::string{main_src}};
     DiagnosticEngine diag;
@@ -156,29 +204,22 @@ static bool check_with_module_file(std::string_view module_src, std::string_view
     auto prog = p.parse_program();
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
 
     TypeChecker checker{diag};
     checker.set_module_registry(&registry);
     bool checked = checker.check(prog);
-    fs::remove_all(root);
     return checked && !diag.has_errors();
 }
 
 static bool check_with_macro_module_file(std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_checker_macro_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"checker_macro_import_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << "package App\n";
     }
-    {
-        std::ofstream out{root / "App" / "Macros.ely"};
-        out << module_src;
-    }
+    files.write("App.Macros", module_src);
 
     SourceManager sm{std::string{main_src}};
     DiagnosticEngine diag;
@@ -187,12 +228,11 @@ static bool check_with_macro_module_file(std::string_view module_src, std::strin
     auto prog = p.parse_program();
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
 
     TypeChecker checker{diag};
     checker.set_module_registry(&registry);
     bool checked = checker.check(prog);
-    fs::remove_all(root);
     EXPECT_TRUE(checked);
     EXPECT_FALSE(diag.has_errors()) << "unexpected type error(s) for: " << main_src;
     return checked && !diag.has_errors();
@@ -202,18 +242,12 @@ static bool check_with_macro_package_manifest_module_file(std::string_view manif
                                                           std::string_view module_src,
                                                           std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_checker_macro_package_manifest_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"checker_macro_package_manifest_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << manifest_src;
     }
-    {
-        std::ofstream out{root / "App" / "Macros.ely"};
-        out << module_src;
-    }
+    files.write("App.Macros", module_src);
 
     SourceManager sm{std::string{main_src}};
     DiagnosticEngine diag;
@@ -222,29 +256,22 @@ static bool check_with_macro_package_manifest_module_file(std::string_view manif
     auto prog = p.parse_program();
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
+    registry.add_search_path(files.root().string());
 
     TypeChecker checker{diag};
     checker.set_module_registry(&registry);
     bool checked = checker.check(prog);
-    fs::remove_all(root);
     return checked && !diag.has_errors();
 }
 
 static bool check_with_package_module_file(std::string_view module_src, std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_checker_package_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"checker_package_import_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << "package App\nversion \"0.1.0\"\n";
     }
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    files.write("App.Core", module_src);
 
     SourceManager sm{std::string{main_src}};
     DiagnosticEngine diag;
@@ -253,13 +280,12 @@ static bool check_with_package_module_file(std::string_view module_src, std::str
     auto prog = p.parse_program();
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
-    registry.set_current_package_root(root.string());
+    registry.add_search_path(files.root().string());
+    registry.set_current_package_root(files.root().string());
 
     TypeChecker checker{diag};
     checker.set_module_registry(&registry);
     bool checked = checker.check(prog);
-    fs::remove_all(root);
     return checked && !diag.has_errors();
 }
 
@@ -267,8 +293,8 @@ static bool check_with_cross_package_module_file(std::string_view module_src,
                                                  std::string_view main_src)
 {
     namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_checker_cross_package_import_file_test";
-    fs::remove_all(root);
+    test::TempModuleGraph files{"checker_cross_package_import_file"};
+    auto root = files.root();
     fs::create_directories(root / "pkg_main");
     fs::create_directories(root / "pkg_lib" / "App");
     {
@@ -297,7 +323,6 @@ static bool check_with_cross_package_module_file(std::string_view module_src,
     TypeChecker checker{diag};
     checker.set_module_registry(&registry);
     bool checked = checker.check(prog);
-    fs::remove_all(root);
     return checked && !diag.has_errors();
 }
 
@@ -305,18 +330,12 @@ static bool check_with_package_manifest_module_file(std::string_view manifest_sr
                                                     std::string_view module_src,
                                                     std::string_view main_src)
 {
-    namespace fs = std::filesystem;
-    auto root = fs::temp_directory_path() / "elysia_checker_package_manifest_import_file_test";
-    fs::remove_all(root);
-    fs::create_directories(root / "App");
+    test::TempModuleGraph files{"checker_package_manifest_import_file"};
     {
-        std::ofstream manifest{root / "package.lang"};
+        std::ofstream manifest{files.root() / "package.lang"};
         manifest << manifest_src;
     }
-    {
-        std::ofstream out{root / "App" / "Core.ely"};
-        out << module_src;
-    }
+    files.write("App.Core", module_src);
 
     SourceManager sm{std::string{main_src}};
     DiagnosticEngine diag;
@@ -325,13 +344,12 @@ static bool check_with_package_manifest_module_file(std::string_view manifest_sr
     auto prog = p.parse_program();
 
     ModuleRegistry registry;
-    registry.add_search_path(root.string());
-    registry.set_current_package_root(root.string());
+    registry.add_search_path(files.root().string());
+    registry.set_current_package_root(files.root().string());
 
     TypeChecker checker{diag};
     checker.set_module_registry(&registry);
     bool checked = checker.check(prog);
-    fs::remove_all(root);
     return checked && !diag.has_errors();
 }
 
@@ -397,11 +415,22 @@ TEST(Checker, BuiltinSignatures)
     check_ok("let f : Float? = toFloat(\"1.25\")");
     check_ok("let b : Bool = isInt(1)");
     check_ok("let n : Int = length(\"abc\")");
-    check_ok("let e : String? = env(\"HOME\")");
-    check_ok("let e : String = envOr(\"MISSING\", \"fallback\")");
+    check_ok("let e : (String?)?IOError = env(\"HOME\")");
+    check_ok("let e : String?IOError = envOr(\"MISSING\", \"fallback\")");
     check_err("let n : Int = toString(42)");
     check_err("let n : Int = toInt(\"123\")");
     check_err("let n : Int = env(\"HOME\")");
+}
+
+TEST(CheckerLimits, RecursionLimitReportsDiagnostic)
+{
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->checker_recursion = 4;
+    limits->parser_recursion = 64;
+    EXPECT_TRUE(
+        check_err_with_limits("let x = if true { if true { if true { if true { if true { 1 } else "
+                              "{ 0 } } else { 0 } } else { 0 } } else { 0 } } else { 0 }",
+                              limits));
 }
 
 TEST(Checker, PathAndEnvPhase1)
@@ -429,9 +458,9 @@ TEST(Checker, FilesystemQueriesPhase3)
 {
     check_ok("let p : Path?IOError = pwd()");
     check_ok("let p : Path? = try? pwd()");
-    check_ok("let b : Bool = exists('.')");
-    check_ok("let b : Bool = isFile('.')");
-    check_ok("let b : Bool = isDir('.')");
+    check_ok("let b : Bool?IOError = exists('.')");
+    check_ok("let b : Bool?IOError = isFile('.')");
+    check_ok("let b : Bool?IOError = isDir('.')");
     check_err("let p : Path = pwd()");
     check_err("let b : Bool = exists(1)");
     check_err("let n : Int = isDir('.')");
@@ -488,12 +517,16 @@ TEST(Checker, StandardLibraryModulesPhase7)
     check_ok_with_std_modules("import OS.ls; let xs : *Path?IOError = ls('.')");
     check_ok_with_std_modules(
         "import OS.Shell as Shell; let r : ProcessResult?IOError = Shell.run(\"printf hi\")");
-    check_ok_with_std_modules("import Collections.Query as Query; let xs = Query.take((1, 2, 3), 2)");
-    check_ok_with_std_modules("import Collections.Query as Query; let xs = Query.drop((1, 2, 3), 1)");
+    check_ok_with_std_modules(
+        "import Collections.Query as Query; let xs = Query.take((1, 2, 3), 2)");
+    check_ok_with_std_modules(
+        "import Collections.Query as Query; let xs = Query.drop((1, 2, 3), 1)");
     check_ok_with_std_modules(
         "import Collections.Query as Query; let xs : *Int = Query.map((1, 2, 3), { x -> x + 1 })");
-    check_ok_with_std_modules("import Collections.Query as Query; let x : Int? = Query.first((1, 2, 3))");
-    check_err_with_std_modules("import Collections.Query as Query; let xs = Query.take((1, 2, 3), \"two\")");
+    check_ok_with_std_modules(
+        "import Collections.Query as Query; let x : Int? = Query.first((1, 2, 3))");
+    check_err_with_std_modules(
+        "import Collections.Query as Query; let xs = Query.take((1, 2, 3), \"two\")");
     check_err_with_std_modules("import OS.pwd; let p : Path = pwd()");
 }
 
@@ -502,9 +535,11 @@ TEST(Checker, StandardDslExpansionPhase8)
     check_ok("let r : ProcessResult?IOError = #shell {: printf hi :}");
     check_ok("let xs = #query {: from x in 1...3 where x > 1 select x + 1 :}");
     check_ok("let users = ((.name \"Amy\", .age 19), (.name \"Bob\", .age 17));"
-             "let xs = #query {:\n from u in users\n where u.age > 18\n select u.name\n order by u.name\n:}");
-    check_ok("let users = ((.name \"Amy\", .age 19), (.name \"Bob\", .age 17));"
-             "let xs = #query {: from u in users where u.age > 18 select u.name order by u.name :}");
+             "let xs = #query {:\n from u in users\n where u.age > 18\n select u.name\n order by "
+             "u.name\n:}");
+    check_ok(
+        "let users = ((.name \"Amy\", .age 19), (.name \"Bob\", .age 17));"
+        "let xs = #query {: from u in users where u.age > 18 select u.name order by u.name :}");
     check_ok("let first = if true { let xs = #query {: from x in 1...3 select x :}; at(xs, 0) }"
              " else { 0 }");
 }
@@ -539,10 +574,9 @@ TEST(Checker, StandardMacroRegistryLoadsSourceDefinedParserDslsPhase8)
 
     const auto* query = registry.find_parser_dsl("query");
     ASSERT_NE(query, nullptr);
-    EXPECT_EQ(query->grammar,
-              "from $binding:ident in $source:expr [where $predicate:expr] select "
-              "$projection:expr [order by $order:expr] [take $take:expr] [drop "
-              "$drop:expr]");
+    EXPECT_EQ(query->grammar, "from $binding:ident in $source:expr [where $predicate:expr] select "
+                              "$projection:expr [order by $order:expr] [take $take:expr] [drop "
+                              "$drop:expr]");
     EXPECT_FALSE(query->emit_input_template.empty());
     EXPECT_FALSE(query->emit_steps.empty());
     EXPECT_FALSE(query->emit_template.empty());
@@ -1210,6 +1244,15 @@ TEST(Checker, MutIndexAssign_ChainedField_Ok)
 {
     check_ok("let Box = struct (.xs *Int); let b : mut _ = Box(.xs (1, 2, 3)); b.xs.0 = 9");
 }
+TEST(Checker, HugeNumericFieldDoesNotThrow)
+{
+    auto source = std::string{"let xs = (1, 2); xs.`"} + std::string(10'000, '9') + "`";
+    EXPECT_NO_THROW({
+        CheckHarness harness{source};
+        harness.run();
+        EXPECT_TRUE(harness.has_errors());
+    });
+}
 
 TEST(Checker, MutIndexAssign_ImmutableBinding_Fail)
 {
@@ -1592,6 +1635,23 @@ TEST(Checker, ImportMalformedPackageManifest_Fail)
 {
     EXPECT_FALSE(check_with_package_manifest_module_file(
         "version \"0.1.0\"\n", "module App.Core; export let x = 5", "import App.Core.x"));
+}
+
+TEST(Checker, PackageManifestHonorsSourceBudget)
+{
+    test::TempModuleGraph files{"checker_manifest_budget"};
+    std::ofstream manifest{files.root() / "package.lang"};
+    manifest << "package " << std::string(128, 'A') << "\n";
+    manifest.close();
+
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->source_bytes = 16;
+    limits->line_bytes = 16;
+    std::string error;
+    auto package = ModuleRegistry::package_info_for_root(files.root().string(), &error, limits);
+
+    EXPECT_FALSE(package.has_value());
+    EXPECT_NE(error.find("exceeds source byte limit"), std::string::npos);
 }
 
 TEST(Checker, ImportInternalSymbolFromDifferentPackageModuleFile_Fail)
@@ -3893,4 +3953,266 @@ TEST(Checker, Ownership_Owned_Assignable)
         let Box = struct (.v Int)
         let b : owned Box = Box(.v 1)
     )");
+}
+
+TEST(Checker, IntrinsicRegistryMatchesStandardSources)
+{
+    DiagnosticEngine diag;
+    auto registry = IntrinsicRegistry::from_standard_sources(diag);
+
+    EXPECT_FALSE(diag.has_errors());
+
+    const std::set<std::string> expected_concurrency{
+        "awaitAll", "awaitAny", "timeout", "Task", "Thread", "Mutex", "Channel", "Atomic",
+    };
+    std::set<std::string> actual_concurrency;
+    for (const auto& entry : registry.entries())
+    {
+        EXPECT_NE(entry.type_annotation, nullptr) << entry.key.module << '.' << entry.key.symbol;
+        if (entry.key.module == "Concurrency")
+        {
+            actual_concurrency.insert(entry.key.symbol);
+            EXPECT_EQ(entry.status, IntrinsicStatus::Unsupported);
+            EXPECT_FALSE(entry.factory);
+            EXPECT_EQ(entry.reason, "concurrency runtime is not implemented");
+        }
+        else
+        {
+            EXPECT_EQ(entry.status, IntrinsicStatus::Linked);
+            EXPECT_TRUE(entry.factory) << entry.key.module << '.' << entry.key.symbol;
+        }
+    }
+    EXPECT_EQ(actual_concurrency, expected_concurrency);
+}
+
+TEST(Checker, IntrinsicRegistryFactoryReturnsRealRootBinding)
+{
+    DiagnosticEngine diag;
+    Evaluator evaluator{diag};
+    auto registry = IntrinsicRegistry::from_standard_sources(diag);
+
+    auto binding = registry.instantiate("Core", "toString", *evaluator.global_env());
+
+    ASSERT_TRUE(binding) << binding.error();
+    EXPECT_EQ(binding->kind(), ValueKind::Closure);
+}
+
+TEST(Checker, MacroRegistryMergeClonesOwnedNodes)
+{
+    DiagnosticEngine diag;
+    MacroRegistry destination;
+    {
+        MacroRegistry source;
+        FunctionDecoratorMacro macro;
+        macro.name = "identity";
+        macro.function = parse_macro_test_program("func (.x Int) -> Int { x }", diag);
+        ASSERT_NE(macro.function, nullptr);
+        source.register_function_decorator(std::move(macro));
+        destination.merge_from(source);
+    }
+    const auto* copied = destination.find_function_decorator("identity");
+    ASSERT_NE(copied, nullptr);
+    EXPECT_NE(copied->function, nullptr);
+}
+
+TEST(Checker, ExpandProgramReturnsExportedMacros)
+{
+    DiagnosticEngine diag;
+    auto program =
+        parse_macro_test_program("module App.Macros\n"
+                                 "export macro twice = parseDsl(.context \"expression\", "
+                                 ".capture \"all\", .emit \"quote \\{ 42 \\}\")\n",
+                                 diag);
+    ASSERT_FALSE(diag.has_errors());
+    auto expanded =
+        expand_program_macros_once(std::move(program), diag, MacroRegistry{}, "App.Macros");
+    EXPECT_NE(expanded.program, nullptr);
+    EXPECT_NE(expanded.exported_macros.find_parser_dsl("twice"), nullptr);
+}
+
+TEST(Checker, ImportedTypeErrorStopsGraphBeforeInstantiation)
+{
+    test::TempModuleGraph files{"import_type_error"};
+    files.write("Bad.Types", "module Bad.Types\nexport let broken : Int = \"not an Int\"\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+    EXPECT_EQ(loader.compile_source("import Bad.Types.broken\nprintln(\"must not execute\")\n",
+                                    "<type-error-main>", diag),
+              nullptr);
+    EXPECT_TRUE(diag.has_errors());
+    EXPECT_EQ(registry.state("Bad.Types"), ModuleState::Failed);
+    EXPECT_NE(registry.state("<type-error-main>"), ModuleState::Loaded);
+}
+
+TEST(Checker, UnknownModuleFailsDuringCompile)
+{
+    ModuleRegistry registry;
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+    EXPECT_EQ(loader.compile_source("import Missing.Module\n", "<missing>", diag), nullptr);
+    ASSERT_TRUE(diag.has_errors());
+    EXPECT_EQ(diag.diagnostics().back().message, "unknown module 'Missing.Module'");
+}
+
+TEST(Checker, UnknownIntrinsicFailsDuringCompile)
+{
+    test::TempModuleGraph files{"unknown_intrinsic"};
+    files.write("Bad.Native", "module Bad.Native\n"
+                              "export intrinsic let mystery : (Int) -> Int\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+    EXPECT_EQ(loader.compile_module("Bad.Native", diag), nullptr);
+    ASSERT_TRUE(diag.has_errors());
+    EXPECT_EQ(diag.diagnostics().back().message, "unknown intrinsic 'Bad.Native.mystery'");
+}
+
+TEST(Checker, ConcurrencyIntrinsicsAreUnsupportedBeforeExecution)
+{
+    ModuleRegistry registry;
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+    EXPECT_EQ(loader.compile_source("import Concurrency.awaitAll\n", "<concurrency>", diag),
+              nullptr);
+    ASSERT_TRUE(diag.has_errors());
+    EXPECT_EQ(diag.diagnostics().back().message, "unsupported intrinsic 'Concurrency.awaitAll': "
+                                                 "concurrency runtime is not implemented");
+}
+
+TEST(Checker, SelfImportReportsFixedCycle)
+{
+    test::TempModuleGraph files{"self_cycle"};
+    files.write("A", "module A\nimport A\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+    EXPECT_EQ(loader.compile_module("A", diag), nullptr);
+    ASSERT_TRUE(diag.has_errors());
+    EXPECT_EQ(diag.diagnostics().back().message, "cyclic module import: A -> A");
+}
+
+TEST(Checker, MutualImportReportsFixedCycle)
+{
+    test::TempModuleGraph files{"mutual_cycle"};
+    files.write("A", "module A\nimport B\n");
+    files.write("B", "module B\nimport A\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+    EXPECT_EQ(loader.compile_module("A", diag), nullptr);
+    ASSERT_TRUE(diag.has_errors());
+    EXPECT_EQ(diag.diagnostics().back().message, "cyclic module import: A -> B -> A");
+}
+
+TEST(ModuleLimits, ImportDepthAcceptsAtLimitAndRejectsOverLimit)
+{
+    test::TempModuleGraph files{"import_depth_limit"};
+    files.write("Leaf", "module Leaf\n");
+    files.write("Middle", "module Middle\nimport Leaf\n");
+    files.write("Root", "module Root\nimport Middle\n");
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->import_depth = 2;
+
+    ModuleRegistry accepted_registry;
+    accepted_registry.add_search_path(files.root().string());
+    ModuleLoader accepted_loader{accepted_registry, intrinsics, nullptr, {}, limits};
+    DiagnosticEngine accepted_diag{limits};
+    EXPECT_NE(accepted_loader.compile_module("Middle", accepted_diag), nullptr);
+    EXPECT_FALSE(accepted_diag.has_errors());
+
+    ModuleRegistry rejected_registry;
+    rejected_registry.add_search_path(files.root().string());
+    ModuleLoader rejected_loader{rejected_registry, intrinsics, nullptr, {}, limits};
+    DiagnosticEngine rejected_diag{limits};
+    EXPECT_EQ(rejected_loader.compile_module("Root", rejected_diag), nullptr);
+    ASSERT_TRUE(rejected_diag.has_errors());
+    EXPECT_EQ(rejected_diag.diagnostics().back().message, "import depth limit exceeded");
+}
+
+TEST(ModuleLimits, ModuleCountAcceptsAtLimitAndRejectsOverLimit)
+{
+    test::TempModuleGraph files{"module_count_limit"};
+    files.write("B", "module B\n");
+    files.write("C", "module C\n");
+    files.write("Two", "module Two\nimport B\n");
+    files.write("Three", "module Three\nimport B\nimport C\n");
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    auto limits = std::make_shared<ExecutionLimits>();
+    limits->modules_per_run = 2;
+
+    ModuleRegistry accepted_registry;
+    accepted_registry.add_search_path(files.root().string());
+    ModuleLoader accepted_loader{accepted_registry, intrinsics, nullptr, {}, limits};
+    DiagnosticEngine accepted_diag{limits};
+    EXPECT_NE(accepted_loader.compile_module("Two", accepted_diag), nullptr);
+    EXPECT_FALSE(accepted_diag.has_errors());
+
+    ModuleRegistry rejected_registry;
+    rejected_registry.add_search_path(files.root().string());
+    ModuleLoader rejected_loader{rejected_registry, intrinsics, nullptr, {}, limits};
+    DiagnosticEngine rejected_diag{limits};
+    EXPECT_EQ(rejected_loader.compile_module("Three", rejected_diag), nullptr);
+    ASSERT_TRUE(rejected_diag.has_errors());
+    EXPECT_EQ(rejected_diag.diagnostics().back().message, "module limit exceeded");
+}
+
+struct CountingExpansionObserver final : ExpansionObserver
+{
+    std::map<std::string, int> counts;
+
+    void expanded(std::string_view module) override { ++counts[std::string{module}]; }
+};
+
+TEST(Checker, ModuleGraphExpandsEachProgramOnce)
+{
+    test::TempModuleGraph files{"one_expansion"};
+    files.write("A", "module A\nimport B\n");
+    files.write("B", "module B\nexport let value = 1\n");
+    ModuleRegistry registry;
+    registry.add_search_path(files.root().string());
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    CountingExpansionObserver observer;
+    ModuleLoader loader{registry, intrinsics, &observer};
+    DiagnosticEngine diag;
+    ASSERT_NE(loader.compile_module("A", diag), nullptr);
+    EXPECT_EQ(observer.counts["A"], 1);
+    EXPECT_EQ(observer.counts["B"], 1);
+}
+
+TEST(Checker, SourceDerivedIntrinsicMetadataSurvivesRootChecking)
+{
+    ModuleRegistry registry;
+    DiagnosticEngine setup;
+    auto intrinsics = IntrinsicRegistry::from_standard_sources(setup);
+    ModuleLoader loader{registry, intrinsics};
+    DiagnosticEngine diag;
+
+    auto compiled = loader.compile_source("import Core.isDict\n", "<intrinsic-metadata>", diag);
+
+    ASSERT_NE(compiled, nullptr);
+    EXPECT_FALSE(diag.has_errors());
+    auto snapshot = registry.snapshot("Core");
+    ASSERT_TRUE(snapshot.has_value());
+    EXPECT_TRUE(snapshot->exports.contains("isDict"));
 }

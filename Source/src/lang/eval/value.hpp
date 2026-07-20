@@ -1,8 +1,11 @@
 #pragma once
 
 #include "lang/ast/node.hpp"
+#include "runtime/execution_limits.hpp"
 
+#include <cassert>
 #include <compare>
+#include <expected>
 #include <functional>
 #include <future>
 #include <map>
@@ -10,6 +13,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace elysc
@@ -269,11 +275,11 @@ struct AsyncVal
 };
 
 // ── Value class ───────────────────────────────────────────────────────────────
-/// Dynamically typed runtime value.  Move-cheap; copies are shared for
-/// collections (copy-on-write semantics can be added later).
+/// Dynamically typed runtime value. Move-cheap; collection copies share storage
+/// until a controlled mutation detaches it with copy-on-write.
 class Value
 {
-public:
+  public:
     Value() noexcept; ///< Default: nil
     ~Value();
 
@@ -346,92 +352,190 @@ public:
 
     [[nodiscard]] const std::string& as_string() const noexcept
     {
+        assert((_kind == ValueKind::String || _kind == ValueKind::Path) && "Value kind mismatch");
         static const std::string empty;
         auto payload = payload_as<std::string>();
         return payload ? *payload : empty;
     }
 
-    [[nodiscard]] const RangeVal& as_range() const noexcept { return *payload_as<RangeVal>(); }
-    [[nodiscard]] ClosureVal& as_closure() { return *payload_as<ClosureVal>(); }
-    [[nodiscard]] const ClosureVal& as_closure() const { return *payload_as<ClosureVal>(); }
+    [[nodiscard]] const RangeVal& as_range() const noexcept
+    {
+        assert(_kind == ValueKind::Range && "Value kind mismatch");
+        return *payload_as<RangeVal>();
+    }
+    [[nodiscard]] ClosureVal& as_closure()
+    {
+        assert(_kind == ValueKind::Closure && "Value kind mismatch");
+        return *payload_as<ClosureVal>();
+    }
+    [[nodiscard]] const ClosureVal& as_closure() const
+    {
+        assert(_kind == ValueKind::Closure && "Value kind mismatch");
+        return *payload_as<ClosureVal>();
+    }
 
     [[nodiscard]] const StructTypeVal& as_struct_type() const
     {
+        assert(_kind == ValueKind::StructType && "Value kind mismatch");
         return *payload_as<StructTypeVal>();
     }
 
-    [[nodiscard]] StructTypeVal& as_struct_type() { return *payload_as<StructTypeVal>(); }
-
-    [[nodiscard]] StructInstanceVal& as_struct_instance()
+    [[nodiscard]] StructTypeVal& as_struct_type()
     {
-        return *payload_as<StructInstanceVal>();
+        assert(_kind == ValueKind::StructType && "Value kind mismatch");
+        return *payload_as<StructTypeVal>();
+    }
+
+    template <typename Fn> decltype(auto) mutate_struct_instance(Fn&& fn)
+    {
+        auto& instance = mutable_struct_instance();
+        using Result = std::invoke_result_t<Fn, StructInstanceVal&>;
+        if constexpr (std::is_void_v<Result>)
+        {
+            std::forward<Fn>(fn)(instance);
+        }
+        else
+        {
+            static_assert(!std::is_reference_v<Result>,
+                          "Value mutators must not return references to internal storage");
+            return std::forward<Fn>(fn)(instance);
+        }
     }
 
     [[nodiscard]] const StructInstanceVal& as_struct_instance() const
     {
+        assert(_kind == ValueKind::StructInstance && "Value kind mismatch");
         return *payload_as<StructInstanceVal>();
     }
 
-    [[nodiscard]] EnumVal& as_enum() { return *payload_as<EnumVal>(); }
-    [[nodiscard]] const EnumVal& as_enum() const { return *payload_as<EnumVal>(); }
-    [[nodiscard]] const ErrorVal& as_error() const { return *payload_as<ErrorVal>(); }
-    [[nodiscard]] std::shared_ptr<ast::Node> as_ast() const { return payload_as<ast::Node>(); }
-    [[nodiscard]] SomeVal& as_some() { return *payload_as<SomeVal>(); }
-    [[nodiscard]] const SomeVal& as_some() const { return *payload_as<SomeVal>(); }
-    [[nodiscard]] RefVal& as_ref() { return *payload_as<RefVal>(); }
-    [[nodiscard]] const RefVal& as_ref() const { return *payload_as<RefVal>(); }
-    [[nodiscard]] AsyncVal& as_async() { return *payload_as<AsyncVal>(); }
-    [[nodiscard]] const AsyncVal& as_async() const { return *payload_as<AsyncVal>(); }
-
-    [[nodiscard]] std::vector<Value>& as_list()
+    template <typename Fn> decltype(auto) mutate_enum(Fn&& fn)
     {
-        auto payload = payload_as<std::vector<Value>>();
-        if (!payload)
+        auto& enum_value = mutable_enum();
+        using Result = std::invoke_result_t<Fn, EnumVal&>;
+        if constexpr (std::is_void_v<Result>)
         {
-            payload = std::make_shared<std::vector<Value>>();
-            _payload = payload;
+            std::forward<Fn>(fn)(enum_value);
         }
-        return *payload;
+        else
+        {
+            static_assert(!std::is_reference_v<Result>,
+                          "Value mutators must not return references to internal storage");
+            return std::forward<Fn>(fn)(enum_value);
+        }
+    }
+    [[nodiscard]] const EnumVal& as_enum() const
+    {
+        assert(_kind == ValueKind::Enum && "Value kind mismatch");
+        return *payload_as<EnumVal>();
+    }
+    [[nodiscard]] const ErrorVal& as_error() const
+    {
+        assert(_kind == ValueKind::Error && "Value kind mismatch");
+        return *payload_as<ErrorVal>();
+    }
+    [[nodiscard]] std::shared_ptr<ast::Node> as_ast() const
+    {
+        assert(_kind == ValueKind::Ast && "Value kind mismatch");
+        return payload_as<ast::Node>();
+    }
+    [[nodiscard]] SomeVal& as_some()
+    {
+        assert(_kind == ValueKind::Some && "Value kind mismatch");
+        return *payload_as<SomeVal>();
+    }
+    [[nodiscard]] const SomeVal& as_some() const
+    {
+        assert(_kind == ValueKind::Some && "Value kind mismatch");
+        return *payload_as<SomeVal>();
+    }
+    [[nodiscard]] RefVal& as_ref()
+    {
+        assert(_kind == ValueKind::Ref && "Value kind mismatch");
+        return *payload_as<RefVal>();
+    }
+    [[nodiscard]] const RefVal& as_ref() const
+    {
+        assert(_kind == ValueKind::Ref && "Value kind mismatch");
+        return *payload_as<RefVal>();
+    }
+    [[nodiscard]] AsyncVal& as_async()
+    {
+        assert(_kind == ValueKind::Async && "Value kind mismatch");
+        return *payload_as<AsyncVal>();
+    }
+    [[nodiscard]] const AsyncVal& as_async() const
+    {
+        assert(_kind == ValueKind::Async && "Value kind mismatch");
+        return *payload_as<AsyncVal>();
+    }
+
+    template <typename Fn> decltype(auto) mutate_list(Fn&& fn)
+    {
+        auto& list = mutable_list();
+        using Result = std::invoke_result_t<Fn, std::vector<Value>&>;
+        if constexpr (std::is_void_v<Result>)
+        {
+            std::forward<Fn>(fn)(list);
+        }
+        else
+        {
+            static_assert(!std::is_reference_v<Result>,
+                          "Value mutators must not return references to internal storage");
+            return std::forward<Fn>(fn)(list);
+        }
     }
 
     [[nodiscard]] const std::vector<Value>& as_list() const
     {
+        assert(_kind == ValueKind::List && "Value kind mismatch");
         static const std::vector<Value> empty;
         auto payload = payload_as<std::vector<Value>>();
         return payload ? *payload : empty;
     }
 
-    [[nodiscard]] std::map<std::string, Value>& as_named_tuple()
+    template <typename Fn> decltype(auto) mutate_named_tuple(Fn&& fn)
     {
-        auto payload = payload_as<std::map<std::string, Value>>();
-        if (!payload)
+        auto& tuple = mutable_named_tuple();
+        using Result = std::invoke_result_t<Fn, std::map<std::string, Value>&>;
+        if constexpr (std::is_void_v<Result>)
         {
-            payload = std::make_shared<std::map<std::string, Value>>();
-            _payload = payload;
+            std::forward<Fn>(fn)(tuple);
         }
-        return *payload;
+        else
+        {
+            static_assert(!std::is_reference_v<Result>,
+                          "Value mutators must not return references to internal storage");
+            return std::forward<Fn>(fn)(tuple);
+        }
     }
 
     [[nodiscard]] const std::map<std::string, Value>& as_named_tuple() const
     {
+        assert(_kind == ValueKind::NamedTuple && "Value kind mismatch");
         static const std::map<std::string, Value> empty;
         auto payload = payload_as<std::map<std::string, Value>>();
         return payload ? *payload : empty;
     }
 
-    [[nodiscard]] std::vector<std::pair<Value, Value>>& as_dict()
+    template <typename Fn> decltype(auto) mutate_dict(Fn&& fn)
     {
-        auto payload = payload_as<std::vector<std::pair<Value, Value>>>();
-        if (!payload)
+        auto& dict = mutable_dict();
+        using Result = std::invoke_result_t<Fn, std::vector<std::pair<Value, Value>>&>;
+        if constexpr (std::is_void_v<Result>)
         {
-            payload = std::make_shared<std::vector<std::pair<Value, Value>>>();
-            _payload = payload;
+            std::forward<Fn>(fn)(dict);
         }
-        return *payload;
+        else
+        {
+            static_assert(!std::is_reference_v<Result>,
+                          "Value mutators must not return references to internal storage");
+            return std::forward<Fn>(fn)(dict);
+        }
     }
 
     [[nodiscard]] const std::vector<std::pair<Value, Value>>& as_dict() const
     {
+        assert(_kind == ValueKind::Dict && "Value kind mismatch");
         static const std::vector<std::pair<Value, Value>> empty;
         auto payload = payload_as<std::vector<std::pair<Value, Value>>>();
         return payload ? *payload : empty;
@@ -448,6 +552,9 @@ public:
 
     [[nodiscard]] Value deep_clone() const;
 
+    [[nodiscard]] std::expected<Value, std::string>
+    clone_bounded(SharedExecutionLimits limits) const;
+
     // ── Comparison ─────────────────────────────────────────────────────────────
     [[nodiscard]] bool operator==(const Value& o) const noexcept;
 
@@ -455,8 +562,93 @@ public:
 
     [[nodiscard]] std::partial_ordering operator<=>(const Value& o) const noexcept;
 
-private:
+  private:
     ValueKind _kind{ValueKind::Nil};
+
+    [[nodiscard]] StructInstanceVal& mutable_struct_instance()
+    {
+        assert(_kind == ValueKind::StructInstance && "Value kind mismatch");
+        auto payload = payload_as<StructInstanceVal>();
+        if (!payload.unique())
+        {
+            auto detached = std::make_shared<StructInstanceVal>(*payload);
+            if (payload->fields)
+            {
+                detached->fields = std::make_shared<std::map<std::string, Value>>(*payload->fields);
+            }
+            _payload = detached;
+            payload = std::move(detached);
+        }
+        return *payload;
+    }
+
+    [[nodiscard]] EnumVal& mutable_enum()
+    {
+        assert(_kind == ValueKind::Enum && "Value kind mismatch");
+        auto payload = payload_as<EnumVal>();
+        if (!payload.unique())
+        {
+            auto detached = std::make_shared<EnumVal>(*payload);
+            if (payload->fields)
+            {
+                detached->fields = std::make_shared<std::map<std::string, Value>>(*payload->fields);
+            }
+            _payload = detached;
+            payload = std::move(detached);
+        }
+        return *payload;
+    }
+
+    [[nodiscard]] std::vector<Value>& mutable_list()
+    {
+        assert(_kind == ValueKind::List && "Value kind mismatch");
+        auto payload = payload_as<std::vector<Value>>();
+        if (!payload)
+        {
+            payload = std::make_shared<std::vector<Value>>();
+            _payload = payload;
+        }
+        else if (!payload.unique())
+        {
+            payload = std::make_shared<std::vector<Value>>(*payload);
+            _payload = payload;
+        }
+        return *payload;
+    }
+
+    [[nodiscard]] std::map<std::string, Value>& mutable_named_tuple()
+    {
+        assert(_kind == ValueKind::NamedTuple && "Value kind mismatch");
+        auto payload = payload_as<std::map<std::string, Value>>();
+        if (!payload)
+        {
+            payload = std::make_shared<std::map<std::string, Value>>();
+            _payload = payload;
+        }
+        else if (!payload.unique())
+        {
+            payload = std::make_shared<std::map<std::string, Value>>(*payload);
+            _payload = payload;
+        }
+        return *payload;
+    }
+
+    [[nodiscard]] std::vector<std::pair<Value, Value>>& mutable_dict()
+    {
+        assert(_kind == ValueKind::Dict && "Value kind mismatch");
+        auto payload = payload_as<std::vector<std::pair<Value, Value>>>();
+        if (!payload)
+        {
+            payload = std::make_shared<std::vector<std::pair<Value, Value>>>();
+            _payload = payload;
+        }
+        else if (!payload.unique())
+        {
+            payload = std::make_shared<std::vector<std::pair<Value, Value>>>(*payload);
+            _payload = payload;
+        }
+        return *payload;
+    }
 
     // Immediate scalar fields
     union
@@ -467,13 +659,26 @@ private:
         char32_t _char;
     };
 
-    // Non-scalar payload (kind-dependent).
-    std::shared_ptr<void> _payload;
+    using Payload = std::variant<
+        std::monostate, std::shared_ptr<std::string>, std::shared_ptr<std::vector<Value>>,
+        std::shared_ptr<std::map<std::string, Value>>,
+        std::shared_ptr<std::vector<std::pair<Value, Value>>>, std::shared_ptr<RangeVal>,
+        std::shared_ptr<ClosureVal>, std::shared_ptr<StructTypeVal>,
+        std::shared_ptr<StructInstanceVal>, std::shared_ptr<EnumVal>, std::shared_ptr<ErrorVal>,
+        std::shared_ptr<ast::Node>, std::shared_ptr<SomeVal>, std::shared_ptr<RefVal>,
+        std::shared_ptr<AsyncVal>>;
 
-    template <typename T>
-    [[nodiscard]] std::shared_ptr<T> payload_as() const noexcept
+    // Non-scalar payload. The variant type records which payloads are valid;
+    // ValueKind remains the language-level tag used by public APIs.
+    Payload _payload;
+
+    template <typename T> [[nodiscard]] std::shared_ptr<T> payload_as() const noexcept
     {
-        return std::static_pointer_cast<T>(_payload);
+        if (const auto* payload = std::get_if<std::shared_ptr<T>>(&_payload))
+        {
+            return *payload;
+        }
+        return nullptr;
     }
 };
 

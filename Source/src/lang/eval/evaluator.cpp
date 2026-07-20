@@ -2,10 +2,15 @@
 
 #include "builtins.hpp"
 #include "diag/source_manager.hpp"
+#include "environment_domain.hpp"
+#include "lang/eval/intrinsic_registry.hpp"
 #include "lang/lexer/lexer.hpp"
 #include "lang/meta/dsl_expander.hpp"
+#include "lang/module/module_loader.hpp"
 #include "lang/module/module_registry.hpp"
+#include "lang/module/module_runtime.hpp"
 #include "lang/parser/parser.hpp"
+#include "util/checked_integer.hpp"
 #include "util/overload.hpp"
 
 #include <algorithm>
@@ -15,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 
 namespace elysc
@@ -30,16 +36,6 @@ struct FieldRefSource
     std::string object_name;
     std::vector<std::string> field_path;
 };
-
-std::optional<std::size_t> field_index(std::string_view field)
-{
-    if (field.empty() ||
-        !std::ranges::all_of(field, [](unsigned char ch) { return std::isdigit(ch); }))
-    {
-        return std::nullopt;
-    }
-    return static_cast<std::size_t>(std::stoull(std::string{field}));
-}
 
 std::string property_setter_name(const std::string& property)
 {
@@ -72,40 +68,6 @@ std::optional<FieldRefSource> parse_field_ref_source(std::string_view source)
         start = next + 1;
     }
     return result;
-}
-
-void register_standard_module(ModuleRegistry& registry, Environment& global, std::string path,
-                              std::initializer_list<const char*> exports)
-{
-    auto module_env = Environment::make_root();
-    std::set<std::string> export_names;
-    for (const char* name : exports)
-    {
-        if (auto value = global.lookup(name))
-        {
-            module_env->define_value_entity(name, *value);
-            export_names.insert(name);
-        }
-    }
-    registry.register_module(std::move(path), std::move(module_env), std::move(export_names));
-}
-
-void register_standard_modules(ModuleRegistry& registry, Environment& global)
-{
-    register_standard_module(registry, global, "Core",
-                             {"print", "println", "toString", "toInt", "toFloat", "sqrt",
-                              "abs", "pow", "count", "at", "first", "last", "append",
-                              "length", "toUpperCase", "toLowerCase", "isInt", "isFloat",
-                              "isString", "isBool", "isList", "isDict", "isFunction",
-                              "isNil"});
-    register_standard_module(registry, global, "OS",
-                             {"pwd", "exists", "isFile", "isDir", "ls", "cat", "grep", "mkdir",
-                              "cd", "run", "processResult", "ioError", "failIO", "env", "envOr"});
-    register_standard_module(registry, global, "OS.Shell", {"run", "grep"});
-    register_standard_module(registry, global, "Collections.Query",
-                             {"filter", "map", "flatMap", "reduce", "sort", "sortBy",
-                              "groupBy", "zip", "take", "drop", "collect", "count", "first",
-                              "last", "forEach"});
 }
 
 std::optional<RuntimeError> validate_module_declaration_layout(const Node* node, bool top_level,
@@ -153,20 +115,6 @@ std::optional<RuntimeError> validate_module_declaration_layout(const Node* node,
                                 node->span};
         }
         seen_module = true;
-    }
-    return std::nullopt;
-}
-
-std::optional<std::string> declared_module_path(const NodePtr& node)
-{
-    if (!node) return std::nullopt;
-    if (node->is<ModuleDecl>()) return node->get<ModuleDecl>().path;
-    if (node->is<Block>())
-    {
-        for (const auto& stmt : node->get<Block>().stmts)
-        {
-            if (stmt && stmt->is<ModuleDecl>()) return stmt->get<ModuleDecl>().path;
-        }
     }
     return std::nullopt;
 }
@@ -261,7 +209,8 @@ const std::string* trailing_ref_return_name(const ast::Node* node)
     return nullptr;
 }
 
-std::optional<Value> lookup_field_ref_value(Environment& env, const FieldRefSource& source)
+std::optional<Value> lookup_field_ref_value(Environment& env, const FieldRefSource& source,
+                                            SharedExecutionLimits limits)
 {
     auto object = env.lookup(source.object_name);
     if (!object || source.field_path.empty())
@@ -271,7 +220,7 @@ std::optional<Value> lookup_field_ref_value(Environment& env, const FieldRefSour
     Value current = std::move(*object);
     for (const auto& field_name : source.field_path)
     {
-        if (auto index = field_index(field_name))
+        if (auto index = parse_field_index(field_name))
         {
             if (current.kind() != ValueKind::List)
             {
@@ -282,8 +231,12 @@ std::optional<Value> lookup_field_ref_value(Environment& env, const FieldRefSour
             {
                 return std::nullopt;
             }
-            Value next = values[*index].deep_clone();
-            current = std::move(next);
+            auto next = values[*index].clone_bounded(limits);
+            if (!next)
+            {
+                return std::nullopt;
+            }
+            current = std::move(*next);
             continue;
         }
         if (current.kind() != ValueKind::StructInstance)
@@ -300,8 +253,12 @@ std::optional<Value> lookup_field_ref_value(Environment& env, const FieldRefSour
         {
             return std::nullopt;
         }
-        Value next = found->second.deep_clone();
-        current = std::move(next);
+        auto next = found->second.clone_bounded(limits);
+        if (!next)
+        {
+            return std::nullopt;
+        }
+        current = std::move(*next);
     }
     return current;
 }
@@ -317,63 +274,60 @@ bool write_field_ref_value(Environment& env, const FieldRefSource& source, Value
     {
         return false;
     }
-    Value* current = &*object;
-    for (std::size_t i = 0; i + 1 < source.field_path.size(); ++i)
+    auto assign_path = [&](this auto&& self, Value& current, std::size_t path_index,
+                           Value& new_value) -> bool
     {
-        if (auto index = field_index(source.field_path[i]))
+        const auto& field_name = source.field_path[path_index];
+        const bool final_field = path_index + 1 == source.field_path.size();
+        if (auto index = parse_field_index(field_name))
         {
-            if (current->kind() != ValueKind::List)
+            if (current.kind() != ValueKind::List)
             {
                 return false;
             }
-            auto& values = current->as_list();
-            if (*index >= values.size())
+            return current.mutate_list(
+                [&](auto& values)
+                {
+                    if (*index >= values.size())
+                    {
+                        return false;
+                    }
+                    if (final_field)
+                    {
+                        values[*index] = std::move(new_value);
+                        return true;
+                    }
+                    return self(values[*index], path_index + 1, new_value);
+                });
+        }
+        if (current.kind() != ValueKind::StructInstance)
+        {
+            return false;
+        }
+        return current.mutate_struct_instance(
+            [&](auto& instance)
             {
-                return false;
-            }
-            current = &values[*index];
-            continue;
-        }
-        if (current->kind() != ValueKind::StructInstance)
-        {
-            return false;
-        }
-        auto& fields = current->as_struct_instance().fields;
-        if (!fields)
-        {
-            return false;
-        }
-        auto found = fields->find(source.field_path[i]);
-        if (found == fields->end())
-        {
-            return false;
-        }
-        current = &found->second;
-    }
-    if (auto index = field_index(source.field_path.back()))
-    {
-        if (current->kind() != ValueKind::List)
-        {
-            return false;
-        }
-        auto& values = current->as_list();
-        if (*index >= values.size())
-        {
-            return false;
-        }
-        values[*index] = std::move(value);
-        return env.assign(source.object_name, std::move(*object));
-    }
-    if (current->kind() != ValueKind::StructInstance)
+                if (!instance.fields)
+                {
+                    return false;
+                }
+                auto found = instance.fields->find(field_name);
+                if (final_field)
+                {
+                    (*instance.fields)[field_name] = std::move(new_value);
+                    return true;
+                }
+                if (found == instance.fields->end())
+                {
+                    return false;
+                }
+                return self(found->second, path_index + 1, new_value);
+            });
+    };
+    if (!assign_path(*object, 0, value))
     {
         return false;
     }
-    auto& fields = current->as_struct_instance().fields;
-    if (!fields)
-    {
-        return false;
-    }
-    (*fields)[source.field_path.back()] = std::move(value);
     return env.assign(source.object_name, std::move(*object));
 }
 
@@ -453,7 +407,6 @@ RuntimeTypeAnnotation runtime_type_annotation_from_ast(const ast::Node* node)
                                 {
                                     annot.kind = RuntimeTypeAnnotation::Kind::Some;
                                     annot.name = type_node_name(d.trait.get());
-                                    annot.inner = inner_from(d.trait);
                                     return annot;
                                 },
                                 [&](const OwnedTypeExpr& d)
@@ -480,37 +433,45 @@ RuntimeTypeAnnotation runtime_type_annotation_from_ast(const ast::Node* node)
                                     annot.name = d.name;
                                     return annot;
                                 },
-                                [&](const auto&)
+                                [&](const Ident& d)
                                 {
                                     annot.kind = RuntimeTypeAnnotation::Kind::Other;
-                                    annot.name = type_node_name(node);
+                                    annot.name = d.name;
                                     return annot;
-                                }},
+                                },
+                                [&](const auto&) { return annot; }},
                       node->data);
 }
 
-ClosureNodeRef closure_node_ref(const ast::NodePtr& node)
+ClosureNodeRef closure_node_ref(const ast::NodePtr& node,
+                                const std::shared_ptr<ast::Node>& keepalive)
 {
     if (!node)
     {
         return {};
     }
+    if (keepalive)
+    {
+        return ClosureNodeRef{std::shared_ptr<const ast::Node>(keepalive, node.get())};
+    }
     return ClosureNodeRef{std::shared_ptr<const ast::Node>{ast::clone_node(node)}};
 }
 
-ClosureParamVal closure_param_from_ast(const ast::Param& param)
+ClosureParamVal closure_param_from_ast(const ast::Param& param,
+                                       const std::shared_ptr<ast::Node>& keepalive)
 {
     return ClosureParamVal{.name = param.name,
                            .type_annot = runtime_type_annotation_from_ast(param.type_annot.get()),
-                           .default_val = closure_node_ref(param.default_val),
+                           .default_val = closure_node_ref(param.default_val, keepalive),
                            .is_ref = param.is_ref};
 }
 
-ClosureCaseArmVal closure_case_arm_from_ast(const ast::CaseArm& arm)
+ClosureCaseArmVal closure_case_arm_from_ast(const ast::CaseArm& arm,
+                                            const std::shared_ptr<ast::Node>& keepalive)
 {
-    return ClosureCaseArmVal{.body = closure_node_ref(arm.body),
-                             .guard = closure_node_ref(arm.guard),
-                             .result = closure_node_ref(arm.result)};
+    return ClosureCaseArmVal{.body = closure_node_ref(arm.body, keepalive),
+                             .guard = closure_node_ref(arm.guard, keepalive),
+                             .result = closure_node_ref(arm.result, keepalive)};
 }
 
 EvalResult eval_closure_fragment(const ClosureNodeRef& ref, Evaluator& evaluator, Environment& env)
@@ -530,14 +491,13 @@ void collect_pack_names(const ast::Node* n, const Environment& env, std::set<std
     {
         return;
     }
-    variant_visit<void>(
-        n->data,
-        overloads{[&](const Ident& nd)
+    std::visit(
+        overloads{[&](const Ident& id)
                   {
-                      auto v = env.lookup(nd.name);
-                      if (v && v->kind() == ValueKind::List)
+                      if (auto value = env.lookup(id.name);
+                          value && value->kind() == ValueKind::List)
                       {
-                          out.insert(nd.name);
+                          out.insert(id.name);
                       }
                   },
                   [&](const BinExpr& nd)
@@ -569,7 +529,9 @@ void collect_pack_names(const ast::Node* n, const Environment& env, std::set<std
                   [&](const TupleLit& nd)
                   {
                       for (const auto& elem : nd.elements)
+                      {
                           collect_pack_names(elem.value.get(), env, out);
+                      }
                   },
                   [&](const DictLit& nd)
                   {
@@ -579,16 +541,70 @@ void collect_pack_names(const ast::Node* n, const Environment& env, std::set<std
                           collect_pack_names(entry.value.get(), env, out);
                       }
                   },
-                  [](const auto&) {}});
+                  [](const auto&) {}},
+        n->data);
 }
-
 } // namespace
 
-// ── Constructor ───────────────────────────────────────────────────────────────
-Evaluator::Evaluator(DiagnosticEngine& diag) : _diag(diag), _entities(*this)
+Evaluator::Evaluator(DiagnosticEngine& diag)
+    : _diag(diag), _limits(default_execution_limits()), _host(HostSession::deny_all()),
+      _environment_domain(std::make_shared<EnvironmentDomain>()),
+      _global(Environment::make_root(_environment_domain)),
+      _owned_lifetime_token(std::make_shared<RuntimeLifetimeToken>()),
+      _lifetime_token(_owned_lifetime_token), _entities(*this)
+{
+    {
+        std::scoped_lock lock{_owned_lifetime_token->mutex};
+        _owned_lifetime_token->evaluator = this;
+    }
+    initialize_runtime();
+}
+
+Evaluator::Evaluator(DiagnosticEngine& diag, std::shared_ptr<HostSession> host,
+                     SharedExecutionLimits limits)
+    : Evaluator(diag, Environment::make_root(std::make_shared<EnvironmentDomain>()), {},
+                std::move(host), std::move(limits))
+{
+}
+
+Evaluator::Evaluator(DiagnosticEngine& diag, std::shared_ptr<Environment> environment,
+                     std::weak_ptr<RuntimeLifetimeToken> token)
+    : Evaluator(diag, std::move(environment), std::move(token), HostSession::deny_all(),
+                default_execution_limits())
+{
+}
+
+Evaluator::Evaluator(DiagnosticEngine& diag, std::shared_ptr<Environment> environment,
+                     std::weak_ptr<RuntimeLifetimeToken> token, std::shared_ptr<HostSession> host,
+                     SharedExecutionLimits limits)
+    : Evaluator(diag, std::move(environment), std::move(token),
+                environment ? environment->domain() : nullptr, std::move(host), std::move(limits))
+{
+}
+
+Evaluator::Evaluator(DiagnosticEngine& diag, std::shared_ptr<Environment> environment,
+                     std::weak_ptr<RuntimeLifetimeToken> token,
+                     std::shared_ptr<EnvironmentDomain> domain, std::shared_ptr<HostSession> host,
+                     SharedExecutionLimits limits)
+    : _diag(diag), _limits(limits ? std::move(limits) : default_execution_limits()),
+      _host(host ? std::move(host) : HostSession::deny_all()),
+      _environment_domain(domain ? std::move(domain) : std::make_shared<EnvironmentDomain>()),
+      _global(std::move(environment)), _lifetime_token(std::move(token)), _entities(*this)
+{
+    initialize_runtime();
+}
+
+void Evaluator::initialize_runtime()
 {
     _async_executor = std::make_shared<AsyncExecutorContext>(*this);
-    _global = Environment::make_root();
+    if (!_global)
+    {
+        _global = Environment::make_root(_environment_domain);
+    }
+    if (!_global->domain())
+    {
+        _environment_domain->register_environment(_global);
+    }
     for (const auto& trait : {"Equatable", "Comparable", "Hashable", "Printable", "Numeric"})
     {
         _entities.define_trait(trait);
@@ -613,102 +629,24 @@ Evaluator::Evaluator(DiagnosticEngine& diag) : _diag(diag), _entities(*this)
     builtin_type("Path", {"Equatable", "Hashable", "Printable"});
     builtin_type("Nil", {"Equatable", "Printable"});
 
-    register_builtins(*_global, *this);
+    register_builtins(*_global, _lifetime_token, _host, _limits);
 }
 
 Evaluator::~Evaluator()
 {
-    if (_async_executor)
+    if (_owned_lifetime_token)
     {
-        _async_executor->shutdown();
-        _async_executor.reset();
+        std::unique_lock lock{_owned_lifetime_token->mutex};
+        _owned_lifetime_token->accepting = false;
+        _owned_lifetime_token->cv.wait(lock,
+                                       [this] { return _owned_lifetime_token->active_calls == 0; });
     }
-}
-
-void Evaluator::set_module_registry(ModuleRegistry* reg)
-{
-    _module_reg = reg;
-    if (_module_reg)
+    shutdown_async();
+    if (_owned_lifetime_token)
     {
-        register_standard_modules(*_module_reg, *_global);
+        std::scoped_lock lock{_owned_lifetime_token->mutex};
+        _owned_lifetime_token->evaluator = nullptr;
     }
-}
-
-EvalResult Evaluator::AsyncExecutorContext::execute(AsyncTaskPayload payload,
-                                                    std::shared_ptr<AsyncTaskTerminal> terminal,
-                                                    SourceSpan span)
-{
-    Evaluator* owner = nullptr;
-    {
-        std::scoped_lock lock(mutex);
-        owner = evaluator;
-    }
-    if (!owner)
-    {
-        if (terminal)
-        {
-            std::scoped_lock lock(terminal->mutex);
-            terminal->value_is_runtime_error = true;
-            terminal->runtime_error_message = "async executor stopped";
-            terminal->runtime_error_span = span;
-            terminal->completed = true;
-        }
-        return runtime_err("async executor stopped", span);
-    }
-    return owner->execute_async_task_body(std::move(payload), std::move(terminal), span);
-}
-
-void Evaluator::AsyncExecutorContext::register_task(std::shared_ptr<AsyncTaskHandle> task)
-{
-    std::scoped_lock lock(mutex);
-    prune_expired_tasks_locked();
-    tasks.push_back(task);
-}
-
-void Evaluator::AsyncExecutorContext::prune_expired_tasks_locked()
-{
-    std::erase_if(tasks, [](const std::weak_ptr<AsyncTaskHandle>& task) { return task.expired(); });
-}
-
-void Evaluator::AsyncExecutorContext::shutdown()
-{
-    std::vector<std::shared_ptr<AsyncTaskHandle>> pending;
-    {
-        std::scoped_lock lock(mutex);
-        pending.reserve(tasks.size());
-        for (const auto& task : tasks)
-        {
-            if (auto handle = task.lock())
-            {
-                pending.push_back(std::move(handle));
-            }
-        }
-        tasks.clear();
-    }
-    for (const auto& task : pending)
-    {
-        if (task)
-        {
-            task->wait();
-        }
-    }
-    pending.clear();
-    {
-        std::scoped_lock lock(mutex);
-        evaluator = nullptr;
-    }
-}
-
-std::set<std::string> Evaluator::module_exports() const
-{
-    std::scoped_lock lock(_module_mutex);
-    return _module_exports;
-}
-
-std::set<std::string> Evaluator::module_internals() const
-{
-    std::scoped_lock lock(_module_mutex);
-    return _module_internals;
 }
 
 void Evaluator::EntityDefinitions::define_trait(std::string name)
@@ -784,8 +722,39 @@ EvalResult Evaluator::eval(const NodePtr& node, Environment& env)
     return eval(*node, env);
 }
 
+EvalResult Evaluator::clone_runtime_value(const Value& value, SourceSpan span) const
+{
+    auto cloned = value.clone_bounded(_limits);
+    if (!cloned)
+    {
+        return runtime_err(cloned.error(), span);
+    }
+    return ok(std::move(*cloned));
+}
+
 EvalResult Evaluator::eval(const Node& node, Environment& env)
 {
+    using DepthMap = std::unordered_map<const Evaluator*, std::size_t>;
+    thread_local DepthMap recursion_depths;
+    auto& depth = recursion_depths[this];
+    struct DepthCleanup
+    {
+        DepthMap& depths;
+        const Evaluator* evaluator;
+        ~DepthCleanup()
+        {
+            auto found = depths.find(evaluator);
+            if (found != depths.end() && found->second == 0)
+            {
+                depths.erase(found);
+            }
+        }
+    } cleanup{recursion_depths, this};
+    RecursionGuard recursion{depth, _limits->evaluator_recursion};
+    if (!recursion)
+    {
+        return runtime_err("evaluator recursion limit exceeded", node.span);
+    }
     return variant_visit<EvalResult>(
         node.data,
         overloads{
@@ -866,7 +835,7 @@ EvalResult Evaluator::eval(const Node& node, Environment& env)
             [&](const LazyExpr& d) -> EvalResult
             {
                 ClosureVal cv;
-                cv.body = closure_node_ref(d.body);
+                cv.body = closure_node_ref(d.body, _program_keepalive);
                 cv.env = env.shared_from_this();
                 return ok(Value::from_closure(std::move(cv)));
             },
@@ -911,7 +880,8 @@ EvalResult Evaluator::eval(const Node& node, Environment& env)
             {
                 if (!d.target)
                 {
-                    return runtime_err("ref expression target must be a binding or field", node.span);
+                    return runtime_err("ref expression target must be a binding or field",
+                                       node.span);
                 }
                 RefVal rv;
                 rv.mode = RefVal::Mode::Borrow;
@@ -929,7 +899,8 @@ EvalResult Evaluator::eval(const Node& node, Environment& env)
                     rv.borrow_set = [weak_env, name](std::shared_ptr<Value> value) -> bool
                     {
                         auto captured = weak_env.lock();
-                        return captured && value ? captured->assign(name, std::move(*value)) : false;
+                        return captured && value ? captured->assign(name, std::move(*value))
+                                                 : false;
                     };
                     return ok(Value::from_ref(std::move(rv)));
                 }
@@ -942,19 +913,20 @@ EvalResult Evaluator::eval(const Node& node, Environment& env)
                                            node.span);
                     }
                     FieldRefSource field_source = std::move(*source);
-                    rv.borrow_get = [weak_env, field_source]() -> std::shared_ptr<Value>
+                    auto limits = _limits;
+                    rv.borrow_get = [weak_env, field_source, limits]() -> std::shared_ptr<Value>
                     {
                         auto captured = weak_env.lock();
                         if (!captured) return nullptr;
-                        auto value = lookup_field_ref_value(*captured, field_source);
+                        auto value = lookup_field_ref_value(*captured, field_source, limits);
                         return value ? std::make_shared<Value>(std::move(*value)) : nullptr;
                     };
                     rv.borrow_set = [weak_env, field_source](std::shared_ptr<Value> value) -> bool
                     {
                         auto captured = weak_env.lock();
-                        return captured && value
-                                   ? write_field_ref_value(*captured, field_source, std::move(*value))
-                                   : false;
+                        return captured && value ? write_field_ref_value(*captured, field_source,
+                                                                         std::move(*value))
+                                                 : false;
                     };
                     return ok(Value::from_ref(std::move(rv)));
                 }
@@ -1410,9 +1382,9 @@ EvalResult Evaluator::eval_func_expr(const FuncExpr& d, Environment& env)
     cv.params.reserve(d.params.size());
     for (const auto& param : d.params)
     {
-        cv.params.push_back(closure_param_from_ast(param));
+        cv.params.push_back(closure_param_from_ast(param, _program_keepalive));
     }
-    cv.body = closure_node_ref(d.body);
+    cv.body = closure_node_ref(d.body, _program_keepalive);
     cv.return_type = runtime_type_annotation_from_ast(d.return_type.get());
     cv.env = env.shared_from_this();
     return ok(Value::from_closure(std::move(cv)));
@@ -1449,222 +1421,6 @@ EvalResult Evaluator::eval_struct_expr(const StructExpr& d, Environment& env)
     return ok(Value::from_struct_type(std::move(sv)));
 }
 
-// ── Function call
-// ─────────────────────────────────────────────────────────────
-EvalResult Evaluator::eval_call(const CallExpr& d, Environment& env)
-{
-    // Method-call syntax: receiver.method(args) — dispatch with the receiver.
-    if (d.callee && d.callee->is<FieldAccess>())
-    {
-        const auto& fa = d.callee->get<FieldAccess>();
-
-        // Trait-qualified syntax: Trait.method(receiver, args...).
-        if (fa.object && fa.object->template is<Ident>())
-        {
-            std::string trait = fa.object->template get<Ident>().name;
-            bool is_declared_trait = false;
-            {
-                std::scoped_lock lock(_entity_mutex);
-                if (auto alias = _trait_alias_targets.find(trait);
-                    alias != _trait_alias_targets.end())
-                {
-                    trait = alias->second;
-                }
-                is_declared_trait = _declared_traits.contains(trait);
-            }
-            if (is_declared_trait)
-            {
-                std::vector<Value> vals;
-                std::vector<std::string> names;
-                vals.reserve(d.args.size());
-                names.reserve(d.args.size());
-                for (const auto& arg : d.args)
-                {
-                    auto res = eval(arg.value, env);
-                    if (!res)
-                    {
-                        return res;
-                    }
-                    vals.push_back(std::move(*res));
-                    names.push_back(arg.name);
-                }
-                if (vals.empty())
-                {
-                    return runtime_err("trait-qualified call requires a receiver", d.callee->span);
-                }
-                Value recv = std::move(vals.front());
-                std::vector<Value> rest;
-                std::vector<std::string> rest_names;
-                rest.reserve(vals.size() - 1);
-                rest_names.reserve(names.size() - 1);
-                for (std::size_t i = 1; i < vals.size(); ++i)
-                {
-                    rest.push_back(std::move(vals[i]));
-                    rest_names.push_back(names[i]);
-                }
-                return dispatch_trait_method(std::move(recv), trait, fa.field, std::move(rest),
-                                             std::move(rest_names), d.callee->span);
-            }
-        }
-
-        auto recv_res = eval(fa.object, env);
-        if (!recv_res)
-        {
-            return recv_res;
-        }
-        Value recv = std::move(*recv_res);
-        bool async_result = false;
-        if (recv.kind() == ValueKind::Async)
-        {
-            auto forced = force_async(recv, fa.object ? fa.object->span : SourceSpan{});
-            if (!forced)
-            {
-                return forced;
-            }
-            recv = std::move(*forced);
-            async_result = true;
-        }
-        if (fa.optional && recv.is_nil())
-        {
-            Value nil = Value::nil();
-            return ok(async_result ? Value::from_async(std::move(nil)) : std::move(nil));
-        }
-
-        std::vector<Value> margs;
-        std::vector<std::string> mnames;
-        margs.reserve(d.args.size());
-        mnames.reserve(d.args.size());
-        for (const auto& arg : d.args)
-        {
-            auto res = eval(arg.value, env);
-            if (!res)
-            {
-                return res;
-            }
-            margs.push_back(std::move(*res));
-            mnames.push_back(arg.name);
-        }
-        auto result = dispatch_method(std::move(recv), fa.field, std::move(margs),
-                                      std::move(mnames), d.callee->span, env);
-        if (!result || !async_result)
-        {
-            return result;
-        }
-        return ok(Value::from_async(std::move(*result)));
-    }
-
-    std::optional<Value> alias_callee;
-    if (d.callee && d.callee->is<Ident>())
-    {
-        std::string target;
-        {
-            std::scoped_lock lock(_entity_mutex);
-            if (auto it = _type_alias_targets.find(d.callee->get<Ident>().name);
-                it != _type_alias_targets.end())
-            {
-                target = it->second;
-            }
-        }
-        if (!target.empty())
-        {
-            alias_callee = env.lookup(target);
-            if (!alias_callee)
-            {
-                return runtime_err("undefined type alias target '" + target + "'", d.callee->span);
-            }
-        }
-    }
-
-    auto callee_res = alias_callee ? EvalResult{std::move(*alias_callee)} : eval(d.callee, env);
-    if (!callee_res)
-    {
-        return callee_res;
-    }
-
-    // Evaluate arguments
-    std::vector<Value> arg_vals;
-    std::vector<std::string> arg_names;
-    std::vector<std::string> ref_sources;
-    arg_vals.reserve(d.args.size());
-    arg_names.reserve(d.args.size());
-    ref_sources.reserve(d.args.size());
-    for (const auto& arg : d.args)
-    {
-        auto res = eval(arg.value, env);
-        if (!res)
-        {
-            return res;
-        }
-        arg_vals.push_back(std::move(*res));
-        arg_names.push_back(arg.name);
-        if (arg.is_ref && arg.value && arg.value->is<Ident>())
-        {
-            ref_sources.push_back(arg.value->get<Ident>().name);
-        }
-        else if (arg.is_ref && arg.value && arg.value->is<FieldAccess>())
-        {
-            if (auto source_name = field_ref_source_name(arg.value.get()))
-            {
-                ref_sources.push_back(std::move(*source_name));
-            }
-            else
-            {
-                ref_sources.push_back({});
-            }
-        }
-        else
-        {
-            ref_sources.push_back({});
-        }
-    }
-
-    Value& callee = *callee_res;
-
-    if (callee.kind() == ValueKind::Closure)
-    {
-        if (is_async_annotation(callee.as_closure().return_type))
-        {
-            return ok(Value::from_async_call(std::move(*callee_res), std::move(arg_vals),
-                                             std::move(arg_names),
-                                             d.callee ? d.callee->span : SourceSpan{},
-                                             env.shared_from_this(), std::move(ref_sources)));
-        }
-        bool async_result = false;
-        const auto& closure = callee.as_closure();
-        for (std::size_t i = 0; i < arg_vals.size(); ++i)
-        {
-            if (arg_vals[i].kind() == ValueKind::Async &&
-                !(closure.has_signature_params && i < closure.params.size() &&
-                  is_async_annotation(closure.params[i].type_annot)))
-            {
-                auto forced = force_async(arg_vals[i], i < d.args.size() && d.args[i].value
-                                                           ? d.args[i].value->span
-                                                           : SourceSpan{});
-                if (!forced)
-                {
-                    return forced;
-                }
-                arg_vals[i] = std::move(*forced);
-                async_result = true;
-            }
-        }
-        auto result =
-            call_closure(callee.as_closure(), std::move(arg_vals), std::move(arg_names),
-                         d.callee ? d.callee->span : SourceSpan{}, &env, std::move(ref_sources));
-        if (!result || !async_result || result->kind() == ValueKind::Async)
-        {
-            return result;
-        }
-        return ok(Value::from_async(std::move(*result)));
-    }
-    if (callee.kind() == ValueKind::StructType)
-    {
-        return call_struct_type(callee.as_struct_type(), std::move(arg_vals), std::move(arg_names));
-    }
-    return runtime_err(callee.type_name() + " is not callable",
-                       d.callee ? d.callee->span : SourceSpan{});
-}
-
 EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
                                    std::vector<std::string> arg_names, SourceSpan call_site,
                                    Environment* caller_env, std::vector<std::string> ref_sources,
@@ -1685,7 +1441,10 @@ EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
             case NativeCallResult::Kind::Throw:
                 return throw_err(std::move(native_result->value()));
             case NativeCallResult::Kind::RuntimeError:
-                return runtime_err(native_result->message(), native_result->span());
+            {
+                auto span = native_result->span();
+                return runtime_err(native_result->message(), span.is_valid() ? span : call_site);
+            }
         }
     }
 
@@ -1777,11 +1536,12 @@ EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
             if (auto field_source = parse_field_ref_source(source_name))
             {
                 FieldRefSource source = std::move(*field_source);
-                rv.borrow_get = [weak_env, source]() -> std::shared_ptr<Value>
+                auto limits = _limits;
+                rv.borrow_get = [weak_env, source, limits]() -> std::shared_ptr<Value>
                 {
                     auto captured = weak_env.lock();
                     if (!captured) return nullptr;
-                    auto value = lookup_field_ref_value(*captured, source);
+                    auto value = lookup_field_ref_value(*captured, source, limits);
                     return value ? std::make_shared<Value>(std::move(*value)) : nullptr;
                 };
                 rv.borrow_set = [weak_env, source](std::shared_ptr<Value> value) -> bool
@@ -1805,7 +1565,8 @@ EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
                 rv.borrow_set = [weak_env, source_name](std::shared_ptr<Value> value) -> bool
                 {
                     auto captured = weak_env.lock();
-                    return captured && value ? captured->assign(source_name, std::move(*value)) : false;
+                    return captured && value ? captured->assign(source_name, std::move(*value))
+                                             : false;
                 };
                 return Value::from_ref(std::move(rv));
             }
@@ -1909,9 +1670,9 @@ EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
                     }
                     if (auto field_source = parse_field_ref_source(source_name))
                     {
-                        auto field_value = caller_env
-                                               ? lookup_field_ref_value(*caller_env, *field_source)
-                                               : std::nullopt;
+                        auto field_value =
+                            caller_env ? lookup_field_ref_value(*caller_env, *field_source, _limits)
+                                       : std::nullopt;
                         if (!field_value)
                         {
                             return runtime_err("ref argument must be a mutable "
@@ -1970,9 +1731,9 @@ EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
                         i < ref_sources.size() ? ref_sources[i] : std::string{};
                     if (auto field_source = parse_field_ref_source(source_name))
                     {
-                        auto field_value = caller_env
-                                               ? lookup_field_ref_value(*caller_env, *field_source)
-                                               : std::nullopt;
+                        auto field_value =
+                            caller_env ? lookup_field_ref_value(*caller_env, *field_source, _limits)
+                                       : std::nullopt;
                         if (!field_value)
                         {
                             return runtime_err("ref argument must be a mutable "
@@ -2034,975 +1795,6 @@ EvalResult Evaluator::call_closure(ClosureVal& fn, std::vector<Value> args,
         return res;
     }
     return finish_regular_closure(std::move(*res));
-}
-
-EvalResult Evaluator::force_async(Value& value, SourceSpan span)
-{
-    if (value.kind() != ValueKind::Async)
-    {
-        return ok(value);
-    }
-    auto& async = value.as_async();
-    bool wait_for_running_task = false;
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (async.state == AsyncState::Running && async.host_task)
-        {
-            wait_for_running_task = true;
-        }
-    }
-    if (wait_for_running_task)
-    {
-        return await_async_task(async, span);
-    }
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (async.value_is_runtime_error)
-        {
-            return runtime_err(async.runtime_error_message, async.runtime_error_span);
-        }
-        if (async.value)
-        {
-            if (async.value_is_throw)
-            {
-                return throw_err(*async.value);
-            }
-            return ok(*async.value);
-        }
-        if (!async.callable || async.callable->kind() != ValueKind::Closure)
-        {
-            return ok(Value::nil());
-        }
-    }
-    return dispatch_async_task(async, span, true);
-}
-
-AsyncRunPolicy Evaluator::select_async_run_policy(const AsyncVal& async) const
-{
-    if (std::any_of(async.ref_sources.begin(), async.ref_sources.end(),
-                    [](const std::string& source) { return !source.empty(); }))
-    {
-        return AsyncRunPolicy::InlineOnly;
-    }
-    if (async.callable && async.callable->kind() == ValueKind::Closure)
-    {
-        const auto& closure = async.callable->as_closure();
-        if (closure.env && closure.env->has_mutable_binding())
-        {
-            return AsyncRunPolicy::InlineOnly;
-        }
-    }
-    return AsyncRunPolicy::HostWorkerEligible;
-}
-
-EvalResult Evaluator::dispatch_async_task(AsyncVal& async, SourceSpan span, bool wait)
-{
-    async.run_policy = select_async_run_policy(async);
-    switch (async.run_policy)
-    {
-        case AsyncRunPolicy::InlineOnly:
-            return run_async_task_inline(async, span);
-        case AsyncRunPolicy::HostWorkerEligible:
-            return start_async_task_host_worker(async, span, wait);
-    }
-    return run_async_task_inline(async, span);
-}
-
-EvalResult Evaluator::run_async_task_inline(AsyncVal& async, SourceSpan span)
-{
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (async.state == AsyncState::Running)
-        {
-            return runtime_err("recursive async await", span);
-        }
-        async.state = AsyncState::Running;
-    }
-    return execute_async_task_body(async, span);
-}
-
-EvalResult Evaluator::start_async_task_host_worker(AsyncVal& async, SourceSpan span, bool wait)
-{
-    bool should_await = false;
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (async.state == AsyncState::Running)
-        {
-            should_await = wait;
-        }
-        else if (async.state == AsyncState::Ready)
-        {
-            should_await = wait;
-        }
-        else
-        {
-            if (!async.callable || async.callable->kind() != ValueKind::Closure)
-            {
-                async.value = std::make_shared<Value>(Value::nil());
-                async.state = AsyncState::Ready;
-                should_await = wait;
-                return should_await ? await_async_task(async, span) : ok(Value::nil());
-            }
-            AsyncTaskPayload payload{.callable = std::move(*async.callable),
-                                     .args = std::move(async.args),
-                                     .arg_names = std::move(async.arg_names),
-                                     .call_site = async.call_site,
-                                     .caller_env = std::move(async.caller_env),
-                                     .ref_sources = std::move(async.ref_sources)};
-            async.callable.reset();
-            async.state = AsyncState::Running;
-            auto task = std::make_shared<AsyncTaskHandle>();
-            task->terminal = std::make_shared<AsyncTaskTerminal>();
-            auto terminal = task->terminal;
-            auto executor = _async_executor;
-            task->task =
-                std::async(std::launch::async,
-                           [executor, payload = std::move(payload), terminal, span]() mutable
-                           { (void)executor->execute(std::move(payload), terminal, span); });
-            async.host_task = task;
-            executor->register_task(std::move(task));
-            should_await = wait;
-        }
-    }
-    return should_await ? await_async_task(async, span) : ok(Value::nil());
-}
-
-EvalResult Evaluator::await_async_task(AsyncVal& async, SourceSpan span)
-{
-    std::shared_ptr<AsyncTaskHandle> task;
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (async.host_task)
-        {
-            task = std::move(async.host_task);
-        }
-    }
-    if (task)
-    {
-        task->wait();
-        apply_async_terminal(async, task->terminal);
-    }
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (async.value_is_runtime_error)
-        {
-            return runtime_err(async.runtime_error_message, async.runtime_error_span);
-        }
-        if (async.value)
-        {
-            if (async.value_is_throw)
-            {
-                return throw_err(*async.value);
-            }
-            return ok(*async.value);
-        }
-    }
-    return runtime_err("async task did not complete", span);
-}
-
-void Evaluator::apply_async_terminal(AsyncVal& async,
-                                     const std::shared_ptr<AsyncTaskTerminal>& terminal)
-{
-    if (!terminal)
-    {
-        return;
-    }
-    std::shared_ptr<Value> value;
-    bool completed = false;
-    bool value_is_throw = false;
-    bool value_is_runtime_error = false;
-    std::string runtime_error_message;
-    SourceSpan runtime_error_span;
-    {
-        std::scoped_lock terminal_lock(terminal->mutex);
-        completed = terminal->completed;
-        value = terminal->value;
-        value_is_throw = terminal->value_is_throw;
-        value_is_runtime_error = terminal->value_is_runtime_error;
-        runtime_error_message = terminal->runtime_error_message;
-        runtime_error_span = terminal->runtime_error_span;
-    }
-    if (!completed)
-    {
-        return;
-    }
-    std::scoped_lock async_lock(async.task_mutex);
-    async.value = std::move(value);
-    async.value_is_throw = value_is_throw;
-    async.value_is_runtime_error = value_is_runtime_error;
-    async.runtime_error_message = std::move(runtime_error_message);
-    async.runtime_error_span = runtime_error_span;
-    async.state = AsyncState::Ready;
-}
-
-EvalResult Evaluator::execute_async_task_body(AsyncVal& async, SourceSpan span)
-{
-    Value callable;
-    std::vector<Value> args;
-    std::vector<std::string> arg_names;
-    SourceSpan call_site;
-    std::shared_ptr<Environment> caller_env;
-    std::vector<std::string> ref_sources;
-    {
-        std::scoped_lock lock(async.task_mutex);
-        if (!async.callable || async.callable->kind() != ValueKind::Closure)
-        {
-            async.value = std::make_shared<Value>(Value::nil());
-            async.state = AsyncState::Ready;
-            return ok(*async.value);
-        }
-        callable = std::move(*async.callable);
-        async.callable.reset();
-        args = std::move(async.args);
-        arg_names = std::move(async.arg_names);
-        call_site = async.call_site;
-        caller_env = std::move(async.caller_env);
-        ref_sources = std::move(async.ref_sources);
-    }
-    auto result = call_closure(callable.as_closure(), std::move(args), std::move(arg_names),
-                               call_site, caller_env.get(), std::move(ref_sources), true);
-    std::scoped_lock lock(async.task_mutex);
-    if (!result)
-    {
-        if (std::holds_alternative<ThrowSignal>(result.error()))
-        {
-            async.value = std::make_shared<Value>(std::get<ThrowSignal>(result.error()).error);
-            async.value_is_throw = true;
-            async.state = AsyncState::Ready;
-            async.callable.reset();
-        }
-        else if (std::holds_alternative<RuntimeError>(result.error()))
-        {
-            const auto& err = std::get<RuntimeError>(result.error());
-            async.value_is_runtime_error = true;
-            async.runtime_error_message = err.message;
-            async.runtime_error_span = err.span;
-            async.state = AsyncState::Ready;
-            async.callable.reset();
-        }
-        return result;
-    }
-    Value ready = std::move(*result);
-    if (ready.kind() == ValueKind::Async)
-    {
-        auto forced = force_async(ready, span);
-        if (!forced)
-        {
-            return forced;
-        }
-        ready = std::move(*forced);
-    }
-    async.value = std::make_shared<Value>(std::move(ready));
-    async.state = AsyncState::Ready;
-    async.callable.reset();
-    return ok(*async.value);
-}
-
-EvalResult Evaluator::execute_async_task_body(AsyncTaskPayload payload,
-                                              std::shared_ptr<AsyncTaskTerminal> terminal,
-                                              SourceSpan span)
-{
-    if (!terminal)
-    {
-        return runtime_err("async task terminal missing", span);
-    }
-    auto finish_runtime_error = [&](std::string message, SourceSpan error_span) -> EvalResult
-    {
-        std::scoped_lock lock(terminal->mutex);
-        terminal->value_is_runtime_error = true;
-        terminal->runtime_error_message = std::move(message);
-        terminal->runtime_error_span = error_span;
-        terminal->completed = true;
-        return runtime_err(terminal->runtime_error_message, terminal->runtime_error_span);
-    };
-    auto finish_throw = [&](Value error) -> EvalResult
-    {
-        std::scoped_lock lock(terminal->mutex);
-        terminal->value = std::make_shared<Value>(std::move(error));
-        terminal->value_is_throw = true;
-        terminal->completed = true;
-        return throw_err(*terminal->value);
-    };
-    auto finish_value = [&](Value value) -> EvalResult
-    {
-        std::scoped_lock lock(terminal->mutex);
-        terminal->value = std::make_shared<Value>(std::move(value));
-        terminal->completed = true;
-        return ok(*terminal->value);
-    };
-
-    if (payload.callable.kind() != ValueKind::Closure)
-    {
-        return finish_value(Value::nil());
-    }
-    auto result = call_closure(payload.callable.as_closure(), std::move(payload.args),
-                               std::move(payload.arg_names), payload.call_site,
-                               payload.caller_env.get(), std::move(payload.ref_sources), true);
-    if (!result)
-    {
-        if (std::holds_alternative<ThrowSignal>(result.error()))
-        {
-            return finish_throw(std::get<ThrowSignal>(result.error()).error);
-        }
-        if (std::holds_alternative<RuntimeError>(result.error()))
-        {
-            const auto& err = std::get<RuntimeError>(result.error());
-            return finish_runtime_error(err.message, err.span);
-        }
-        return result;
-    }
-    Value ready = std::move(*result);
-    if (ready.kind() == ValueKind::Async)
-    {
-        auto forced = force_async(ready, span);
-        if (!forced)
-        {
-            if (std::holds_alternative<ThrowSignal>(forced.error()))
-            {
-                return finish_throw(std::get<ThrowSignal>(forced.error()).error);
-            }
-            if (std::holds_alternative<RuntimeError>(forced.error()))
-            {
-                const auto& err = std::get<RuntimeError>(forced.error());
-                return finish_runtime_error(err.message, err.span);
-            }
-            return forced;
-        }
-        ready = std::move(*forced);
-    }
-    return finish_value(std::move(ready));
-}
-
-EvalResult Evaluator::launch_async(Value& value, SourceSpan span)
-{
-    if (value.kind() != ValueKind::Async)
-    {
-        return ok(value);
-    }
-    auto& async = value.as_async();
-    if (async.state != AsyncState::Pending)
-    {
-        return ok(value);
-    }
-    auto result = dispatch_async_task(async, span, false);
-    if (!result && std::holds_alternative<ThrowSignal>(result.error()))
-    {
-        return ok(value);
-    }
-    if (!result)
-    {
-        return result;
-    }
-    return ok(value);
-}
-
-EvalResult Evaluator::call_struct_type(StructTypeVal& st, std::vector<Value> args,
-                                       std::vector<std::string> arg_names)
-{
-    std::map<std::string, Value> fields;
-    if (!arg_names.empty() && !arg_names[0].empty())
-    {
-        std::set<std::string> field_names{st.field_names.begin(), st.field_names.end()};
-        std::set<std::string> seen_arg_fields;
-        for (std::size_t i = 0; i < arg_names.size(); ++i)
-        {
-            if (!field_names.contains(arg_names[i]))
-            {
-                return runtime_err("unknown field '" + arg_names[i] + "'", SourceSpan{});
-            }
-            if (!seen_arg_fields.insert(arg_names[i]).second)
-            {
-                return runtime_err("duplicate field '" + arg_names[i] + "'", SourceSpan{});
-            }
-            fields.emplace(arg_names[i], std::move(args[i]));
-        }
-    }
-    else
-    {
-        for (std::size_t i = 0; i < st.field_names.size() && i < args.size(); ++i)
-        {
-            fields.emplace(st.field_names[i], std::move(args[i]));
-        }
-    }
-    StructInstanceVal inst;
-    inst.type_name = st.name;
-    inst.fields = std::make_shared<std::map<std::string, Value>>(std::move(fields));
-    return ok(Value::from_struct_instance(std::move(inst)));
-}
-
-// ── Method dispatch
-// ───────────────────────────────────────────────────────────
-EvalResult Evaluator::dispatch_method(Value receiver, const std::string& name,
-                                      std::vector<Value> args, std::vector<std::string> arg_names,
-                                      SourceSpan span, Environment& env)
-{
-    // 1. `some Trait` — dynamic dispatch via the boxed vtable.
-    if (receiver.kind() == ValueKind::Some)
-    {
-        auto& sv = receiver.as_some();
-        if (sv.vtable)
-        {
-            if (auto it = sv.vtable->methods.find(name); it != sv.vtable->methods.end())
-            {
-                Value method = it->second;
-                std::vector<Value> full;
-                full.reserve(args.size() + 1);
-                full.push_back(sv.inner ? *sv.inner : Value::nil());
-                for (auto& a : args)
-                {
-                    full.push_back(std::move(a));
-                }
-                std::vector<std::string> names(full.size());
-                return call_closure(method.as_closure(), std::move(full), std::move(names), span);
-            }
-        }
-        Value inner = sv.inner ? *sv.inner : Value::nil();
-        return dispatch_method(std::move(inner), name, std::move(args), std::move(arg_names), span,
-                               env);
-    }
-
-    // 2. Ownership reference — deref to the underlying value.
-    if (receiver.kind() == ValueKind::Ref)
-    {
-        auto cell = receiver.as_ref().get();
-        if (!cell)
-        {
-            return ok(Value::nil());
-        } // weak ref released
-        return dispatch_method(*cell, name, std::move(args), std::move(arg_names), span, env);
-    }
-
-    // 3. Method registered for the concrete type via `extend`.
-    std::string tn = receiver.type_name();
-    std::optional<Value> registry_method;
-    {
-        std::scoped_lock lock(_entity_mutex);
-        if (auto tt = _type_traits.find(tn); tt != _type_traits.end())
-        {
-            std::vector<std::string> candidates;
-            for (const auto& trait : tt->second)
-            {
-                const bool required = [&]
-                {
-                    auto rt = _trait_methods.find(trait);
-                    return rt != _trait_methods.end() && rt->second.contains(name);
-                }();
-                const bool provided = [&]
-                {
-                    auto pt = _trait_methods_impls.find(trait);
-                    return pt != _trait_methods_impls.end() && pt->second.contains(name);
-                }();
-                if (required || provided)
-                {
-                    candidates.push_back(trait);
-                }
-            }
-            if (candidates.size() > 1)
-            {
-                return runtime_err("ambiguous method '" + name + "' on " + tn + "; qualify with " +
-                                       candidates.front() + "." + name,
-                                   span);
-            }
-        }
-
-        if (auto it = _methods.find(tn); it != _methods.end())
-        {
-            if (auto mit = it->second.find(name); mit != it->second.end())
-            {
-                registry_method = mit->second;
-            }
-        }
-
-        if (!registry_method)
-        {
-            if (auto tt = _type_traits.find(tn); tt != _type_traits.end())
-            {
-                for (const auto& trait : tt->second)
-                {
-                    auto kit = _trait_methods_impls.find(trait);
-                    if (kit == _trait_methods_impls.end())
-                    {
-                        continue;
-                    }
-                    if (auto mit = kit->second.find(name); mit != kit->second.end())
-                    {
-                        registry_method = mit->second;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (registry_method)
-    {
-        Value method = std::move(*registry_method);
-        std::vector<Value> full;
-        full.reserve(args.size() + 1);
-        full.push_back(receiver);
-        for (auto& a : args)
-        {
-            full.push_back(std::move(a));
-        }
-        std::vector<std::string> names(full.size());
-        return call_closure(method.as_closure(), std::move(full), std::move(names), span);
-    }
-
-    // 4. Data field holding a closure (struct instance or named tuple).
-    if (receiver.kind() == ValueKind::StructInstance)
-    {
-        const auto& fields = receiver.as_struct_instance().fields;
-        if (fields)
-        {
-            if (auto fit = fields->find(name);
-                fit != fields->end() && fit->second.kind() == ValueKind::Closure)
-            {
-                Value method = fit->second;
-                return call_closure(method.as_closure(), std::move(args), std::move(arg_names),
-                                    span);
-            }
-        }
-    }
-    if (receiver.kind() == ValueKind::NamedTuple)
-    {
-        const auto& tup = receiver.as_named_tuple();
-        if (auto fit = tup.find(name); fit != tup.end() && fit->second.kind() == ValueKind::Closure)
-        {
-            Value method = fit->second;
-            return call_closure(method.as_closure(), std::move(args), std::move(arg_names), span);
-        }
-    }
-
-    // 5. UFCS fallback: free function with the receiver as the first argument.
-    if (auto fn = env.lookup(name); fn && fn->kind() == ValueKind::Closure)
-    {
-        std::vector<Value> full;
-        full.reserve(args.size() + 1);
-        full.push_back(std::move(receiver));
-        for (auto& a : args)
-        {
-            full.push_back(std::move(a));
-        }
-        std::vector<std::string> names(full.size());
-        return call_closure(fn->as_closure(), std::move(full), std::move(names), span);
-    }
-
-    return runtime_err("no method '" + name + "' on " + tn, span);
-}
-
-EvalResult Evaluator::dispatch_trait_method(Value receiver, const std::string& trait,
-                                            const std::string& name, std::vector<Value> args,
-                                            std::vector<std::string> arg_names, SourceSpan span)
-{
-    if (receiver.kind() == ValueKind::Some)
-    {
-        auto& sv = receiver.as_some();
-        receiver = sv.inner ? *sv.inner : Value::nil();
-    }
-    if (receiver.kind() == ValueKind::Ref)
-    {
-        auto cell = receiver.as_ref().get();
-        if (!cell)
-        {
-            return ok(Value::nil());
-        }
-        receiver = *cell;
-    }
-
-    std::string tn = receiver.type_name();
-    Value method;
-    bool found = false;
-    {
-        std::scoped_lock lock(_entity_mutex);
-        if (auto tt = _type_traits.find(tn);
-            tt == _type_traits.end() || !tt->second.contains(trait))
-        {
-            return runtime_err(tn + " does not implement trait '" + trait + "'", span);
-        }
-        if (auto kit = _trait_methods_impls.find(trait); kit != _trait_methods_impls.end())
-        {
-            if (auto mit = kit->second.find(name); mit != kit->second.end())
-            {
-                method = mit->second;
-                found = true;
-            }
-        }
-        if (!found)
-        {
-            if (auto it = _methods.find(tn); it != _methods.end())
-            {
-                if (auto mit = it->second.find(name); mit != it->second.end())
-                {
-                    method = mit->second;
-                    found = true;
-                }
-            }
-        }
-    }
-    if (!found)
-    {
-        return runtime_err("trait '" + trait + "' has no method '" + name + "' for " + tn, span);
-    }
-
-    std::vector<Value> full;
-    full.reserve(args.size() + 1);
-    full.push_back(std::move(receiver));
-    for (auto& a : args)
-    {
-        full.push_back(std::move(a));
-    }
-    std::vector<std::string> names;
-    names.reserve(arg_names.size() + 1);
-    names.emplace_back();
-    for (auto& arg_name : arg_names)
-    {
-        names.push_back(std::move(arg_name));
-    }
-    return call_closure(method.as_closure(), std::move(full), std::move(names), span);
-}
-
-// ── Type-annotation coercion (ownership / some boxing)
-// ────────────────────────
-Value Evaluator::coerce_to_annotation(Value v, const ast::Node* annot)
-{
-    if (!annot)
-    {
-        return v;
-    }
-
-    if (annot->is<MutTypeExpr>())
-    {
-        return coerce_to_annotation(std::move(v), annot->get<MutTypeExpr>().inner.get());
-    }
-    if (annot->is<AsyncTypeExpr>())
-    {
-        if (v.kind() == ValueKind::Async)
-        {
-            return v;
-        }
-        return Value::from_async(
-            coerce_to_annotation(std::move(v), annot->get<AsyncTypeExpr>().inner.get()));
-    }
-    if (annot->is<OptTypeExpr>())
-    {
-        return coerce_to_annotation(std::move(v), annot->get<OptTypeExpr>().inner.get());
-    }
-    if (annot->is<ThrowTypeExpr>())
-    {
-        return coerce_to_annotation(std::move(v), annot->get<ThrowTypeExpr>().value_type.get());
-    }
-    if (annot->is<PackTypeExpr>())
-    {
-        return coerce_to_annotation(std::move(v), annot->get<PackTypeExpr>().inner.get());
-    }
-
-    // `some Trait` — box the concrete value with a vtable snapshot.
-    if (annot->is<SomeTypeExpr>())
-    {
-        if (v.kind() == ValueKind::Some)
-        {
-            return v;
-        }
-        SomeVal sv;
-        auto vt = std::make_shared<VTable>();
-        vt->trait_name = type_node_name(annot->get<SomeTypeExpr>().trait.get());
-        {
-            std::scoped_lock lock(_entity_mutex);
-            if (auto it = _methods.find(v.type_name()); it != _methods.end())
-            {
-                vt->methods = it->second;
-            }
-            if (auto it = _trait_methods_impls.find(vt->trait_name);
-                it != _trait_methods_impls.end())
-            {
-                for (const auto& [mname, method] : it->second)
-                {
-                    vt->methods[mname] = method;
-                }
-            }
-        }
-        sv.inner = std::make_shared<Value>(std::move(v));
-        sv.vtable = std::move(vt);
-        return Value::from_some(std::move(sv));
-    }
-
-    // Ownership references: owned / shared / weak.
-    auto wrap_ref = [&](RefVal::Mode mode, const ast::Node* inner) -> Value
-    {
-        // Sharing an existing reference reuses its heap cell (ARC: refcount++).
-        if (v.kind() == ValueKind::Ref)
-        {
-            auto cell = v.as_ref().get();
-            RefVal rv;
-            rv.mode = mode;
-            if (mode == RefVal::Mode::Weak)
-            {
-                rv.weakref = cell;
-            }
-            else
-            {
-                rv.strong = cell;
-            }
-            return Value::from_ref(std::move(rv));
-        }
-        Value boxed = coerce_to_annotation(std::move(v), inner);
-        auto cell = std::make_shared<Value>(std::move(boxed));
-        RefVal rv;
-        rv.mode = mode;
-        if (mode == RefVal::Mode::Weak)
-        {
-            rv.weakref = cell;
-        }
-        else
-        {
-            rv.strong = cell;
-        }
-        return Value::from_ref(std::move(rv));
-    };
-    if (annot->is<OwnedTypeExpr>())
-    {
-        return wrap_ref(RefVal::Mode::Owned, annot->get<OwnedTypeExpr>().inner.get());
-    }
-    if (annot->is<SharedTypeExpr>())
-    {
-        return wrap_ref(RefVal::Mode::Shared, annot->get<SharedTypeExpr>().inner.get());
-    }
-    if (annot->is<WeakTypeExpr>())
-    {
-        return wrap_ref(RefVal::Mode::Weak, annot->get<WeakTypeExpr>().inner.get());
-    }
-
-    return v;
-}
-
-Value Evaluator::coerce_to_annotation(Value v, const RuntimeTypeAnnotation& annot)
-{
-    if (annot.kind == RuntimeTypeAnnotation::Kind::None)
-    {
-        return v;
-    }
-    const auto coerce_inner = [&](Value value) -> Value
-    {
-        return annot.inner ? coerce_to_annotation(std::move(value), *annot.inner)
-                           : std::move(value);
-    };
-
-    if (annot.kind == RuntimeTypeAnnotation::Kind::Mut ||
-        annot.kind == RuntimeTypeAnnotation::Kind::Opt ||
-        annot.kind == RuntimeTypeAnnotation::Kind::Throw ||
-        annot.kind == RuntimeTypeAnnotation::Kind::Pack)
-    {
-        return coerce_inner(std::move(v));
-    }
-    if (annot.kind == RuntimeTypeAnnotation::Kind::Async)
-    {
-        if (v.kind() == ValueKind::Async)
-        {
-            return v;
-        }
-        return Value::from_async(coerce_inner(std::move(v)));
-    }
-    if (annot.kind == RuntimeTypeAnnotation::Kind::Some)
-    {
-        if (v.kind() == ValueKind::Some)
-        {
-            return v;
-        }
-        SomeVal sv;
-        auto vt = std::make_shared<VTable>();
-        vt->trait_name = annot.name;
-        {
-            std::scoped_lock lock(_entity_mutex);
-            if (auto it = _methods.find(v.type_name()); it != _methods.end())
-            {
-                vt->methods = it->second;
-            }
-            if (auto it = _trait_methods_impls.find(vt->trait_name);
-                it != _trait_methods_impls.end())
-            {
-                for (const auto& [mname, method] : it->second)
-                {
-                    vt->methods[mname] = method;
-                }
-            }
-        }
-        sv.inner = std::make_shared<Value>(std::move(v));
-        sv.vtable = std::move(vt);
-        return Value::from_some(std::move(sv));
-    }
-
-    auto wrap_ref = [&](RefVal::Mode mode) -> Value
-    {
-        if (v.kind() == ValueKind::Ref)
-        {
-            auto cell = v.as_ref().get();
-            RefVal rv;
-            rv.mode = mode;
-            if (mode == RefVal::Mode::Weak)
-            {
-                rv.weakref = cell;
-            }
-            else
-            {
-                rv.strong = cell;
-            }
-            return Value::from_ref(std::move(rv));
-        }
-        Value boxed = coerce_inner(std::move(v));
-        auto cell = std::make_shared<Value>(std::move(boxed));
-        RefVal rv;
-        rv.mode = mode;
-        if (mode == RefVal::Mode::Weak)
-        {
-            rv.weakref = cell;
-        }
-        else
-        {
-            rv.strong = cell;
-        }
-        return Value::from_ref(std::move(rv));
-    };
-    if (annot.kind == RuntimeTypeAnnotation::Kind::Owned)
-    {
-        return wrap_ref(RefVal::Mode::Owned);
-    }
-    if (annot.kind == RuntimeTypeAnnotation::Kind::Shared)
-    {
-        return wrap_ref(RefVal::Mode::Shared);
-    }
-    if (annot.kind == RuntimeTypeAnnotation::Kind::Weak)
-    {
-        return wrap_ref(RefVal::Mode::Weak);
-    }
-    return v;
-}
-
-// ── Field access
-// ──────────────────────────────────────────────────────────────
-EvalResult Evaluator::eval_field(const FieldAccess& d, Environment& env)
-{
-    auto obj_res = eval(d.object, env);
-    if (!obj_res)
-    {
-        return obj_res;
-    }
-    auto access_field = [&](Value obj) -> EvalResult
-    {
-        // Optional chain: x?.field — return nil if obj is nil
-        if (d.optional && obj.is_nil())
-        {
-            return ok(Value::nil());
-        }
-
-        // Auto-deref ownership references.
-        if (obj.kind() == ValueKind::Ref)
-        {
-            auto& rv = obj.as_ref();
-            auto cell = rv.get();
-            if (rv.mode == RefVal::Mode::Borrow && d.field == "value")
-            {
-                return ok(cell ? *cell : Value::nil());
-            }
-            // `weak` access via `.value` yields the underlying optional (nil if
-            // released).
-            if (rv.mode == RefVal::Mode::Weak && d.field == "value")
-            {
-                return ok(cell ? *cell : Value::nil());
-            }
-            if (!cell)
-            {
-                return ok(Value::nil());
-            }
-            obj = *cell;
-        }
-        // Auto-deref `some Trait` boxes for plain field reads.
-        if (obj.kind() == ValueKind::Some)
-        {
-            const auto& sv = obj.as_some();
-            Value inner = sv.inner ? sv.inner->deep_clone() : Value::nil();
-            obj = std::move(inner);
-        }
-        if (obj.kind() == ValueKind::Error && obj.as_error().inner)
-        {
-            Value inner = obj.as_error().inner->deep_clone();
-            obj = std::move(inner);
-        }
-
-        if (obj.kind() == ValueKind::StructInstance)
-        {
-            const auto& fields = obj.as_struct_instance().fields;
-            if (fields)
-            {
-                if (auto it = fields->find(d.field); it != fields->end())
-                {
-                    return ok(it->second.deep_clone());
-                }
-            }
-            bool has_getter = false;
-            {
-                std::scoped_lock lock(_entity_mutex);
-                if (auto methods = _methods.find(obj.type_name()); methods != _methods.end())
-                {
-                    has_getter = methods->second.contains(d.field);
-                }
-            }
-            if (has_getter)
-            {
-                return dispatch_method(std::move(obj), d.field, {}, {}, d.object ? d.object->span : SourceSpan{}, env);
-            }
-            return runtime_err("struct has no field '" + d.field + "'");
-        }
-        if (obj.kind() == ValueKind::List)
-        {
-            auto index = field_index(d.field);
-            if (!index)
-            {
-                return runtime_err("cannot access field '" + d.field + "' on list");
-            }
-            const auto& values = obj.as_list();
-            if (*index >= values.size())
-            {
-                return runtime_err("list index ." + d.field + " is out of bounds");
-            }
-            return ok(values[*index].deep_clone());
-        }
-        if (obj.kind() == ValueKind::NamedTuple)
-        {
-            const auto& tup = obj.as_named_tuple();
-            if (auto it = tup.find(d.field); it != tup.end())
-            {
-                return ok(it->second.deep_clone());
-            }
-            return runtime_err("tuple has no field '" + d.field + "'");
-        }
-
-        // UFCS: x.f(args) → f(x, args) — look up f in enclosing env
-        // For field access without call, check env for the name and apply UFCS
-        auto fn_opt = env.lookup(d.field);
-        if (fn_opt && fn_opt->kind() == ValueKind::Closure)
-        {
-            return ok(std::move(*fn_opt)); // Caller is responsible for the call
-        }
-
-        return runtime_err("cannot access field '" + d.field + "' on " + obj.type_name());
-    };
-
-    Value obj = std::move(*obj_res);
-    if (obj.kind() == ValueKind::Async)
-    {
-        auto forced = force_async(obj, d.object ? d.object->span : SourceSpan{});
-        if (!forced)
-        {
-            return forced;
-        }
-        auto result = access_field(std::move(*forced));
-        if (!result)
-        {
-            return result;
-        }
-        return ok(Value::from_async(std::move(*result)));
-    }
-    return access_field(std::move(obj));
 }
 
 // ── If expression
@@ -3162,7 +1954,7 @@ bool Evaluator::match_pattern(const Node& pat, const Value& val, Environment& ou
                       {
                           Value payload = Value::from_named_tuple(
                               val.as_enum().fields ? *val.as_enum().fields
-                                                    : std::map<std::string, Value>{});
+                                                   : std::map<std::string, Value>{});
                           return match_pattern(*d.nested, payload, out_env);
                       }
                       return match_pattern(*d.base, val, out_env) &&
@@ -3444,7 +2236,7 @@ EvalResult Evaluator::eval_closure(const ClosureExpr& d, Environment& env)
 {
     ClosureVal cv;
     cv.param_names = d.params; // ClosureExpr has vector<string>
-    cv.body = closure_node_ref(d.body);
+    cv.body = closure_node_ref(d.body, _program_keepalive);
     cv.env = env.shared_from_this();
     return ok(Value::from_closure(std::move(cv)));
 }
@@ -3458,7 +2250,7 @@ EvalResult Evaluator::eval_case_closure(const CaseClosure& d, Environment& env)
     cv.arms.reserve(d.arms.size());
     for (const auto& arm : d.arms)
     {
-        cv.arms.push_back(closure_case_arm_from_ast(arm));
+        cv.arms.push_back(closure_case_arm_from_ast(arm, _program_keepalive));
     }
     cv.env = env.shared_from_this();
     return ok(Value::from_closure(std::move(cv)));
@@ -3930,17 +2722,19 @@ EvalResult Evaluator::numeric_binop(std::string_view op, const Value& lhs, const
         }
         int64_t li = lhs.as_int();
         int64_t ri = rhs.as_int();
+        auto checked_result = [&](std::optional<int64_t> result) -> EvalResult
+        { return result ? ok(Value::from_int(*result)) : runtime_err("integer overflow", span); };
         if (op == "+")
         {
-            return ok(Value::from_int(li + ri));
+            return checked_result(checked_add(li, ri));
         }
         if (op == "-")
         {
-            return ok(Value::from_int(li - ri));
+            return checked_result(checked_subtract(li, ri));
         }
         if (op == "*")
         {
-            return ok(Value::from_int(li * ri));
+            return checked_result(checked_multiply(li, ri));
         }
         if (op == "/")
         {
@@ -3948,7 +2742,7 @@ EvalResult Evaluator::numeric_binop(std::string_view op, const Value& lhs, const
             {
                 return runtime_err("integer division by zero", span);
             }
-            return ok(Value::from_int(li / ri));
+            return checked_result(checked_divide(li, ri));
         }
         if (op == "%")
         {
@@ -3956,7 +2750,7 @@ EvalResult Evaluator::numeric_binop(std::string_view op, const Value& lhs, const
             {
                 return runtime_err("integer modulo by zero", span);
             }
-            return ok(Value::from_int(li % ri));
+            return checked_result(checked_modulo(li, ri));
         }
     }
     return runtime_err("unsupported arithmetic op");
@@ -3995,7 +2789,10 @@ EvalResult Evaluator::eval_unop(const UnExpr& d, Environment& env)
     {
         if (operand->kind() == ValueKind::Int)
         {
-            return finish(ok(Value::from_int(-operand->as_int())));
+            auto value = checked_negate(operand->as_int());
+            return value ? finish(ok(Value::from_int(*value)))
+                         : runtime_err("integer overflow",
+                                       d.operand ? d.operand->span : SourceSpan{});
         }
         if (operand->kind() == ValueKind::Float)
         {
@@ -4044,7 +2841,8 @@ EvalResult Evaluator::eval_assign(const AssignExpr& d, Environment& env)
             }
         }
         auto source_name = field_ref_source_name(d.target.get());
-        auto object_source_name = field.object ? field_ref_source_name(field.object.get()) : std::nullopt;
+        auto object_source_name =
+            field.object ? field_ref_source_name(field.object.get()) : std::nullopt;
         if (object_source_name)
         {
             auto obj = eval(field.object, env);
@@ -4138,7 +2936,7 @@ EvalResult Evaluator::eval_string_lit(const StringLit& d, Environment& env)
             // (simplified: just produce a closure for the whole string)
             ClosureVal cv;
             cv.param_names.push_back(seg.closure_param);
-            cv.body = closure_node_ref(seg.expr);
+            cv.body = closure_node_ref(seg.expr, _program_keepalive);
             cv.env = env.shared_from_this();
             return ok(Value::from_closure(std::move(cv)));
         }
@@ -4160,6 +2958,10 @@ EvalResult Evaluator::eval_tuple_lit(const TupleLit& d, Environment& env)
     {
         return ok(Value::nil());
     } // unit ()
+    if (d.elements.size() > _limits->collection_elements)
+    {
+        return runtime_err("collection element limit exceeded");
+    }
 
     bool named = d.is_named();
     if (named)
@@ -4205,6 +3007,10 @@ EvalResult Evaluator::eval_tuple_lit(const TupleLit& d, Environment& env)
 // ──────────────────────────────────────────────────────────────
 EvalResult Evaluator::eval_dict_lit(const DictLit& d, Environment& env)
 {
+    if (d.entries.size() > _limits->collection_elements)
+    {
+        return runtime_err("collection element limit exceeded");
+    }
     std::vector<std::pair<Value, Value>> entries;
     entries.reserve(d.entries.size());
     for (const auto& e : d.entries)
@@ -4376,194 +3182,6 @@ EvalResult Evaluator::invoke(ClosureVal& fn, std::vector<Value> args)
 {
     std::vector<std::string> names(args.size(), "");
     return call_closure(fn, std::move(args), std::move(names), {});
-}
-
-// ── Module import
-// ─────────────────────────────────────────────────────────────
-EvalResult Evaluator::eval_import(const ImportDecl& d, Environment& env)
-{
-    if (!_module_reg) return ok(Value::nil());
-
-    std::optional<RuntimeError> load_error;
-
-    auto load_module = [&](const std::string& module_path) -> ModuleRegistry::ModuleInfo*
-    {
-        if (auto* found = _module_reg->find(module_path))
-        {
-            if (found->loaded && found->env) return found;
-        }
-
-        // Resolve module path to file candidates
-        auto candidates = _module_reg->resolve_candidates(module_path);
-        for (const auto& file_path : candidates)
-        {
-            std::string err;
-            auto sm = SourceManager::from_file(file_path, &err);
-            if (!err.empty()) continue;
-
-            DiagnosticEngine sub_diag;
-            Lexer sub_lex{sm, sub_diag};
-            Parser sub_parser{sub_lex, sub_diag};
-            auto prog = sub_parser.parse_program();
-            if (sub_diag.has_errors()) continue;
-            auto declared = declared_module_path(prog);
-            if (!declared)
-            {
-                load_error = RuntimeError{
-                    "imported module file must declare module '" + module_path + "'", SourceSpan{}};
-                return nullptr;
-            }
-            if (*declared != module_path)
-            {
-                load_error = RuntimeError{"module declaration '" + *declared +
-                                              "' does not match import path '" + module_path + "'",
-                                          SourceSpan{}};
-                return nullptr;
-            }
-
-            Evaluator sub_eval{sub_diag};
-            sub_eval.set_module_registry(_module_reg);
-            auto result = sub_eval.eval_program(std::move(prog));
-            if (!result) continue; // evaluation failed
-
-            std::string package_error;
-            auto package = ModuleRegistry::package_info_for_file(file_path, &package_error);
-            if (!package_error.empty())
-            {
-                load_error = RuntimeError{package_error, SourceSpan{}};
-                return nullptr;
-            }
-            _module_reg->register_module(module_path, sub_eval.global_env(),
-                                         sub_eval.module_exports(), sub_eval.module_internals(),
-                                         package ? package->root : std::string{},
-                                         package ? package->name : std::string{},
-                                         package ? package->version : std::string{});
-            return _module_reg->find(module_path);
-        }
-        return nullptr;
-    };
-
-    std::string module_path = d.path;
-    std::string import_symbol = d.symbol;
-    ModuleRegistry::ModuleInfo* info = load_module(module_path);
-    if (load_error) return std::unexpected(EvalSignal{*load_error});
-
-    if (!info && import_symbol.empty() && !d.is_wildcard)
-    {
-        auto dot = d.path.rfind('.');
-        if (dot != std::string::npos && dot > 0 && dot + 1 < d.path.size())
-        {
-            std::string candidate_module = d.path.substr(0, dot);
-            std::string candidate_symbol = d.path.substr(dot + 1);
-            if (auto* split_info = load_module(candidate_module))
-            {
-                module_path = std::move(candidate_module);
-                import_symbol = std::move(candidate_symbol);
-                info = split_info;
-            }
-            if (load_error) return std::unexpected(EvalSignal{*load_error});
-        }
-    }
-
-    if (!info)
-    {
-        // Module not found — not an error (may be a future std-lib stub)
-        return ok(Value::nil());
-    }
-
-    // Determine which names to bring into scope
-    bool same_package_internal =
-        !info->package_root.empty() && info->package_root == _module_reg->current_package_root();
-    auto is_visible_import = [&](const std::string& name)
-    {
-        return info->exports.contains(name) ||
-               (same_package_internal && info->internals.contains(name));
-    };
-    auto visible_names = [&]()
-    {
-        std::set<std::string> names = info->exports;
-        if (same_package_internal)
-        {
-            names.insert(info->internals.begin(), info->internals.end());
-        }
-        return names;
-    };
-
-    if (!import_symbol.empty())
-    {
-        // import Foo.Bar.symbol  or  import Foo.Bar.symbol as Alias
-        if (!is_visible_import(import_symbol))
-        {
-            return runtime_err("imported symbol '" + import_symbol +
-                               "' is not exported by module '" + module_path + "'");
-        }
-        auto val = info->env->lookup(import_symbol);
-        if (val)
-        {
-            std::string local = d.alias.empty() ? import_symbol : d.alias;
-            if (env.has_local(local))
-            {
-                return runtime_err("import conflicts with existing binding '" + local + "'");
-            }
-            env.define_value_entity(local, *val);
-        }
-    }
-    else if (d.is_wildcard)
-    {
-        // import Foo.Bar.*
-        for (const auto& name : visible_names())
-        {
-            auto val = info->env->lookup(name);
-            if (val)
-            {
-                if (env.has_local(name))
-                {
-                    return runtime_err("import conflicts with existing binding '" + name + "'");
-                }
-                env.define_value_entity(name, *val);
-            }
-        }
-    }
-    else
-    {
-        // import Foo.Bar  — bring all visible names into scope; with alias,
-        // bind Alias as a tuple.
-        if (!d.alias.empty())
-        {
-            if (env.has_local(d.alias))
-            {
-                return runtime_err("import conflicts with existing binding '" + d.alias + "'");
-            }
-            std::map<std::string, Value> fields;
-            for (const auto& name : visible_names())
-            {
-                auto val = info->env->lookup(name);
-                if (val)
-                {
-                    fields.emplace(name, *val);
-                }
-            }
-            env.define_value_entity(d.alias, Value::from_named_tuple(std::move(fields)));
-            return ok(Value::nil());
-        }
-
-        // import Foo.Bar  — bring all visible names into scope.
-        for (const auto& name : visible_names())
-        {
-            auto val = info->env->lookup(name);
-            if (val)
-            {
-                std::string local = name;
-                if (env.has_local(local))
-                {
-                    return runtime_err("import conflicts with existing binding '" + local + "'");
-                }
-                env.define_value_entity(local, *val);
-            }
-        }
-    }
-
-    return ok(Value::nil());
 }
 
 } // namespace elysc

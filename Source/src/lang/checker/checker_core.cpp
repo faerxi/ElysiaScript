@@ -1,10 +1,13 @@
 #include "checker.hpp"
 
 #include "diag/source_manager.hpp"
+#include "lang/eval/intrinsic_registry.hpp"
 #include "lang/lexer/lexer.hpp"
 #include "lang/meta/dsl_expander.hpp"
+#include "lang/module/module_loader.hpp"
 #include "lang/module/module_registry.hpp"
 #include "lang/parser/parser.hpp"
+#include "util/checked_integer.hpp"
 #include "util/overload.hpp"
 
 #include <algorithm>
@@ -19,93 +22,6 @@ namespace elysc
 {
 
 using namespace ast;
-
-namespace
-{
-
-std::optional<std::size_t> field_index(std::string_view field)
-{
-    if (field.empty() ||
-        !std::ranges::all_of(field, [](unsigned char ch) { return std::isdigit(ch); }))
-    {
-        return std::nullopt;
-    }
-    return static_cast<std::size_t>(std::stoull(std::string{field}));
-}
-
-void register_standard_module_metadata(ModuleRegistry& registry, const TypeEnv& global,
-                                       std::string path, std::initializer_list<const char*> exports)
-{
-    std::set<std::string> export_names;
-    std::unordered_map<std::string, TypeInfo> export_types;
-    for (const char* name : exports)
-    {
-        if (auto ty = global.lookup(name))
-        {
-            export_names.insert(name);
-            export_types.emplace(name, *ty);
-        }
-    }
-    registry.register_module_exports(std::move(path), std::move(export_names),
-                                     std::move(export_types));
-}
-
-TypeInfo query_function_type(std::string_view name)
-{
-    auto tv = [](std::string type_name) { return TypeInfo::typevar(std::move(type_name)); };
-    auto pack_of = [&](std::string type_name) { return TypeInfo::pack(tv(std::move(type_name))); };
-    auto fn = [](std::vector<TypeInfo> params, TypeInfo ret)
-    { return TypeInfo::func(std::move(params), std::move(ret)); };
-
-    if (name == "filter") return fn({pack_of("T"), fn({tv("T")}, TypeInfo::bool_())}, pack_of("T"));
-    if (name == "map") return fn({pack_of("T"), fn({tv("T")}, tv("U"))}, pack_of("U"));
-    if (name == "flatMap") return fn({pack_of("T"), fn({tv("T")}, TypeInfo::unknown())}, TypeInfo::unknown());
-    if (name == "reduce") return fn({pack_of("T"), tv("U"), fn({tv("U"), tv("T")}, tv("U"))}, tv("U"));
-    if (name == "sort") return fn({TypeInfo::unknown(), TypeInfo::unknown()}, TypeInfo::unknown());
-    if (name == "sortBy") return fn({pack_of("T"), fn({tv("T")}, tv("K"))}, pack_of("T"));
-    if (name == "groupBy") return fn({pack_of("T"), fn({tv("T")}, tv("K"))}, TypeInfo::unknown());
-    if (name == "zip") return fn({pack_of("T"), pack_of("U")}, TypeInfo::unknown());
-    if (name == "take") return fn({pack_of("T"), TypeInfo::int_()}, pack_of("T"));
-    if (name == "drop") return fn({pack_of("T"), TypeInfo::int_()}, pack_of("T"));
-    if (name == "collect") return fn({pack_of("T")}, pack_of("T"));
-    if (name == "count") return fn({TypeInfo::unknown()}, TypeInfo::int_());
-    if (name == "first") return fn({pack_of("T")}, TypeInfo::optional(tv("T")));
-    if (name == "last") return fn({pack_of("T")}, TypeInfo::optional(tv("T")));
-    if (name == "forEach") return fn({pack_of("T"), fn({tv("T")}, TypeInfo::unknown())}, TypeInfo::nil());
-    return TypeInfo::unknown();
-}
-
-void register_query_module_metadata(ModuleRegistry& registry)
-{
-    std::set<std::string> exports{"filter", "map", "flatMap", "reduce", "sort", "sortBy",
-                                  "groupBy", "zip", "take", "drop", "collect", "count",
-                                  "first", "last", "forEach"};
-    std::unordered_map<std::string, TypeInfo> export_types;
-    for (const auto& name : exports)
-    {
-        export_types.emplace(name, query_function_type(name));
-    }
-    registry.register_module_exports("Collections.Query", std::move(exports),
-                                     std::move(export_types));
-}
-
-void register_standard_module_metadata(ModuleRegistry& registry, const TypeEnv& global)
-{
-    register_standard_module_metadata(registry, global, "Core",
-                                      {"print", "println", "toString", "toInt", "toFloat",
-                                       "sqrt", "abs", "pow", "count", "at", "first", "last",
-                                       "append", "length", "toUpperCase", "toLowerCase", "isInt",
-                                       "isFloat", "isString", "isBool", "isList", "isDict",
-                                       "isFunction", "isNil"});
-    register_standard_module_metadata(registry, global, "OS",
-                                      {"pwd", "exists", "isFile", "isDir", "ls", "cat", "grep",
-                                       "mkdir", "cd", "run", "processResult", "ioError", "failIO",
-                                       "env", "envOr"});
-    register_standard_module_metadata(registry, global, "OS.Shell", {"run", "grep"});
-    register_query_module_metadata(registry);
-}
-
-} // namespace
 
 static void validate_module_declaration_layout(const NodePtr& node, DiagnosticEngine& diag,
                                                bool top_level, bool& seen_module)
@@ -1055,8 +971,9 @@ TypeInfo TypeChecker::return_type_for_expected_ref(const ast::Node* node, const 
 }
 
 // ── TypeChecker ───────────────────────────────────────────────────────────────
-TypeChecker::TypeChecker(DiagnosticEngine& diag)
-    : _diag(diag), _global(TypeEnv::make_root()), _entities(*this)
+TypeChecker::TypeChecker(DiagnosticEngine& diag, SharedExecutionLimits limits)
+        : _diag(diag), _limits(limits ? std::move(limits) : default_execution_limits()),
+            _global(TypeEnv::make_root()), _entities(*this)
 {
     for (const auto& trait : {"Equatable", "Comparable", "Hashable", "Printable", "Numeric"})
     {
@@ -1132,8 +1049,10 @@ TypeChecker::TypeChecker(DiagnosticEngine& diag)
     builtin_function("length", {TypeInfo::string_()}, TypeInfo::int_());
     builtin_function("toUpperCase", {TypeInfo::string_()}, TypeInfo::string_());
     builtin_function("toLowerCase", {TypeInfo::string_()}, TypeInfo::string_());
-    builtin_function("env", {TypeInfo::string_()}, optional(TypeInfo::string_()));
-    builtin_function("envOr", {TypeInfo::string_(), TypeInfo::string_()}, TypeInfo::string_());
+    builtin_function("env", {TypeInfo::string_()},
+                     TypeInfo::throwable(optional(TypeInfo::string_()), io_error_type()));
+    builtin_function("envOr", {TypeInfo::string_(), TypeInfo::string_()},
+                     TypeInfo::throwable(TypeInfo::string_(), io_error_type()));
     builtin_function("processResult", {TypeInfo::string_(), TypeInfo::string_(), TypeInfo::int_()},
                      process_result_type());
     builtin_function("ioError", {TypeInfo::string_(), TypeInfo::int_(), TypeInfo::path()},
@@ -1143,9 +1062,12 @@ TypeChecker::TypeChecker(DiagnosticEngine& diag)
     builtin_function("run", {TypeInfo::string_()},
                      TypeInfo::throwable(process_result_type(), io_error_type()));
     builtin_function("pwd", {}, TypeInfo::throwable(TypeInfo::path(), io_error_type()));
-    builtin_function("exists", {TypeInfo::path()}, TypeInfo::bool_());
-    builtin_function("isFile", {TypeInfo::path()}, TypeInfo::bool_());
-    builtin_function("isDir", {TypeInfo::path()}, TypeInfo::bool_());
+    builtin_function("exists", {TypeInfo::path()},
+                     TypeInfo::throwable(TypeInfo::bool_(), io_error_type()));
+    builtin_function("isFile", {TypeInfo::path()},
+                     TypeInfo::throwable(TypeInfo::bool_(), io_error_type()));
+    builtin_function("isDir", {TypeInfo::path()},
+                     TypeInfo::throwable(TypeInfo::bool_(), io_error_type()));
     builtin_function("ls", {TypeInfo::path()},
                      TypeInfo::throwable(TypeInfo::pack(TypeInfo::path()), io_error_type()));
     builtin_function("cat", {TypeInfo::pack(TypeInfo::path())},
@@ -1161,15 +1083,23 @@ TypeChecker::TypeChecker(DiagnosticEngine& diag)
     {
         builtin_function(pred, {unknown()}, TypeInfo::bool_());
     }
+    install_intrinsic_prelude(default_intrinsic_registry());
 }
 
-void TypeChecker::set_module_registry(ModuleRegistry* reg)
+void TypeChecker::install_intrinsic_prelude(const IntrinsicRegistry& intrinsics)
 {
-    _module_reg = reg;
-    if (_module_reg)
+    const bool previous_intrinsic_annotation = _in_intrinsic_annotation;
+    _in_intrinsic_annotation = true;
+    for (const auto& entry : intrinsics.entries())
     {
-        register_standard_module_metadata(*_module_reg, *_global);
+        if (!entry.prelude || entry.status != IntrinsicStatus::Linked || !entry.type_annotation)
+        {
+            continue;
+        }
+        _entities.define_value(*_global, entry.key.symbol,
+                               from_type_node(entry.type_annotation.get(), _global.get()));
     }
+    _in_intrinsic_annotation = previous_intrinsic_annotation;
 }
 
 void TypeChecker::EntityDefinitions::define_type(TypeEnv& env, std::string name, TypeInfo ty,
@@ -1431,6 +1361,12 @@ bool TypeChecker::check(const ast::NodePtr& program)
 {
     if (!program) return true;
     expand_program_macros(*program, _diag, _module_reg);
+    return check_expanded(program);
+}
+
+bool TypeChecker::check_expanded(const ast::NodePtr& program)
+{
+    if (!program) return true;
     bool seen_module = false;
     validate_module_declaration_layout(program, _diag, true, seen_module);
     if (program->is<Block>())
@@ -1467,6 +1403,15 @@ TypeInfo TypeChecker::from_type_node(const ast::Node* node, const TypeEnv* env) 
                 using T = std::decay_t<decltype(d)>;
                 if constexpr (std::is_same_v<T, NamedTypeExpr>)
                 {
+                    if (_in_intrinsic_annotation && d.name == "Any")
+                    {
+                        return TypeInfo::unknown();
+                    }
+                    if (_in_intrinsic_annotation && d.name.size() == 1 && d.name.front() >= 'A' &&
+                        d.name.front() <= 'Z')
+                    {
+                        return TypeInfo::typevar(d.name);
+                    }
                     if (!d.args.empty() && env)
                     {
                         if (const auto* def = lookup_generic_struct(d.name, *env))
@@ -1671,7 +1616,7 @@ TypeInfo TypeChecker::infer_generic_arg_from_actual(const GenericStructDef& def,
                                                     const std::string& param_name,
                                                     const TypeInfo& actual, TypeEnv& env) const
 {
-    if (actual.kind() != TypeInfo::Kind::NamedTuple || !def.fields)
+    if (actual.kind() != TypeInfo::Kind::NamedTuple || def.fields.empty())
     {
         return TypeInfo::unknown();
     }
@@ -1684,7 +1629,7 @@ TypeInfo TypeChecker::infer_generic_arg_from_actual(const GenericStructDef& def,
 
     std::unordered_map<std::string, TypeInfo> binds;
     const auto& actual_fields = actual.fields();
-    for (const auto& field : *def.fields)
+    for (const auto& field : def.fields)
     {
         auto actual_it = std::find_if(actual_fields.begin(), actual_fields.end(),
                                       [&](const auto& item) { return item.first == field.name; });
@@ -2031,201 +1976,6 @@ void TypeChecker::bind_typevars(const TypeInfo& pattern, const TypeInfo& actual,
     }
 }
 
-std::string TypeChecker::trait_constraint_name(const TypeInfo& t)
-{
-    if (t.kind() == TypeInfo::Kind::Trait)
-    {
-        return t.type_name();
-    }
-    if (t.kind() == TypeInfo::Kind::Named)
-    {
-        return t.type_name();
-    }
-    if (t.kind() == TypeInfo::Kind::Any || t.kind() == TypeInfo::Kind::Some)
-    {
-        return trait_constraint_name(t.inner());
-    }
-    if (t.kind() == TypeInfo::Kind::Union)
-    {
-        // Minimal support: pick lhs name for now.
-        if (t.left().kind() == TypeInfo::Kind::Named)
-        {
-            return t.left().type_name();
-        }
-    }
-    return {};
-}
-
-bool TypeChecker::is_known_trait(std::string const& name) const
-{
-    return _declared_traits.contains(name);
-}
-
-// ── satisfies_predicate — does concrete `from` satisfy a trait predicate? ──────
-bool TypeChecker::satisfies_predicate(const TypeInfo& from, const TypeInfo& pred) const
-{
-    // Gradual typing: Unknown / TypeVar satisfy any predicate.
-    if (from.is_unknown() || from.is_typevar()) return true;
-    // Strip storage / mutability wrappers off the value type.
-    if (from.is_mut() || from.kind() == TypeInfo::Kind::Owned ||
-        from.kind() == TypeInfo::Kind::Shared || from.kind() == TypeInfo::Kind::Weak)
-    {
-        return satisfies_predicate(from.inner(), pred);
-    }
-    switch (pred.kind())
-    {
-        case TypeInfo::Kind::Trait:
-            return type_implements_trait(from, pred.type_name());
-        case TypeInfo::Kind::Any:
-        case TypeInfo::Kind::Some:
-            return satisfies_predicate(from, pred.inner());
-        case TypeInfo::Kind::TraitAnd:
-            return satisfies_predicate(from, pred.left()) &&
-                   satisfies_predicate(from, pred.right());
-        case TypeInfo::Kind::TraitOr:
-            return satisfies_predicate(from, pred.left()) ||
-                   satisfies_predicate(from, pred.right());
-        case TypeInfo::Kind::TraitNot:
-            return !satisfies_predicate(from, pred.inner());
-        default:
-            // A concrete type used in predicate position — e.g. the operand of
-            // `~` in `Numeric & ~Float` — is a type-identity test.
-            return from.to_string() == pred.to_string();
-    }
-}
-
-bool TypeChecker::type_implements_trait(const TypeInfo& ty, const std::string& trait) const
-{
-    std::string name;
-    switch (ty.kind())
-    {
-        case TypeInfo::Kind::Int:
-            name = "Int";
-            break;
-        case TypeInfo::Kind::Float:
-            name = "Float";
-            break;
-        case TypeInfo::Kind::String:
-            name = "String";
-            break;
-        case TypeInfo::Kind::Bool:
-            name = "Bool";
-            break;
-        case TypeInfo::Kind::Char:
-            name = "Char";
-            break;
-        case TypeInfo::Kind::Path:
-            name = "Path";
-            break;
-        case TypeInfo::Kind::Nil:
-            name = "Nil";
-            break;
-        case TypeInfo::Kind::Named:
-            name = ty.type_name();
-            break;
-        case TypeInfo::Kind::NamedTuple:
-            name = ty.type_name();
-            break;
-        default:
-            return false;
-    }
-
-    if (auto ut = _type_traits.find(name); ut != _type_traits.end() && ut->second.contains(trait))
-    {
-        return true;
-    }
-    return false;
-}
-
-// ── is_assignable — gradual typing ────────────────────────────────────────────
-bool TypeChecker::is_assignable(const TypeInfo& from, const TypeInfo& to) const
-{
-    // Unknown is compatible with everything (gradual typing)
-    if (from.is_unknown() || to.is_unknown()) return true;
-    if (from.is_typevar() || to.is_typevar()) return true;
-    // Never is assignable to anything
-    if (from.is_never()) return true;
-    // Predicate target: value must satisfy the trait predicate.
-    if (to.is_predicate()) return satisfies_predicate(from, to);
-    // Exact match
-    if (from == to) return true;
-    // Nil is assignable to T?
-    if (from.is_nil() && to.is_optional()) return true;
-    // T is assignable to T?
-    if (to.is_optional() && is_assignable(from, to.inner())) return true;
-    // T is assignable to T|U  or  U|T
-    if (to.is_union())
-    {
-        if (is_assignable(from, to.left()) || is_assignable(from, to.right())) return true;
-    }
-    if (from.kind() == TypeInfo::Kind::Dict && to.kind() == TypeInfo::Kind::Dict)
-    {
-        return is_assignable(from.left(), to.left()) && is_assignable(from.right(), to.right());
-    }
-    if (from.kind() == TypeInfo::Kind::Pack && to.kind() == TypeInfo::Kind::Pack)
-    {
-        return is_assignable(from.inner(), to.inner());
-    }
-    if (from.kind() == TypeInfo::Kind::Func && to.kind() == TypeInfo::Kind::Func)
-    {
-        const auto& from_params = from.type_list();
-        const auto& to_params = to.type_list();
-        if (from_params.size() != to_params.size()) return false;
-        for (std::size_t i = 0; i < from_params.size(); ++i)
-        {
-            if (!is_assignable(from_params[i], to_params[i])) return false;
-        }
-        return is_assignable(from.ret_type(), to.ret_type());
-    }
-    if (from.is_throwable() && to.is_throwable())
-    {
-        return is_assignable(from.left(), to.left()) && is_assignable(from.right(), to.right());
-    }
-    // Throwable value: T?E — assignable if value side matches
-    if (to.is_throwable() && is_assignable(from, to.left())) return true;
-    // Positional tuple/list literals are assignable to homogeneous pack annotations
-    // when every element matches the inferred pack element type.
-    if (to.kind() == TypeInfo::Kind::Pack && from.kind() == TypeInfo::Kind::Positional)
-    {
-        for (const auto& elem : from.type_list())
-        {
-            if (!is_assignable(elem, to.inner())) return false;
-        }
-        return true;
-    }
-    // async T — `async` propagates implicitly (Docs/LANGUAGE_TYPE.md §4.4):
-    // a plain value of type T is assignable to `async T`.
-    if (to.kind() == TypeInfo::Kind::Async && is_assignable(from, to.inner())) return true;
-    // Ownership qualifiers wrap implicitly (Docs/LANGUAGE_TYPE.md §4.5): a value of
-    // type T may initialize an `owned`/`shared`/`weak` binding of T.  An
-    // existing reference of any ownership mode may also re-bind to another.
-    if ((to.kind() == TypeInfo::Kind::Owned || to.kind() == TypeInfo::Kind::Shared ||
-         to.kind() == TypeInfo::Kind::Weak))
-    {
-        TypeInfo f = from;
-        if (f.kind() == TypeInfo::Kind::Owned || f.kind() == TypeInfo::Kind::Shared ||
-            f.kind() == TypeInfo::Kind::Weak)
-        {
-            f = f.inner();
-        }
-        if (is_assignable(f, to.inner())) return true;
-    }
-    // Strip Mut wrapper on target
-    if (to.is_mut() && is_assignable(from, to.inner())) return true;
-    // Named type vs primitive aliases
-    if (from.kind() == TypeInfo::Kind::Named && to.kind() == TypeInfo::Kind::Named)
-        return from.type_name() == to.type_name();
-    // Int/Float numeric widening
-    if (from.kind() == TypeInfo::Kind::Int && to.kind() == TypeInfo::Kind::Float) return true;
-    return false;
-}
-
-bool TypeChecker::union_contains(const TypeInfo& union_ty, const TypeInfo& ty) const
-{
-    if (!union_ty.is_union()) return is_assignable(ty, union_ty);
-    return union_contains(union_ty.left(), ty) || union_contains(union_ty.right(), ty);
-}
-
 // ── check_type_positions — concrete vs predicate enforcement (LANGUAGE_TYPE §1/§12) ─
 void TypeChecker::check_type_positions(const ast::Node* node, bool storage, bool outermost,
                                        bool allow_infer_hole)
@@ -2384,10 +2134,10 @@ std::optional<TypeInfo> TypeChecker::instantiate_generic_struct(const GenericStr
         inst_env->define(def.param_names[i], args[i]);
     }
     std::vector<std::pair<std::string, TypeInfo>> fields;
-    if (def.fields)
+    if (!def.fields.empty())
     {
-        fields.reserve(def.fields->size());
-        for (const auto& f : *def.fields)
+        fields.reserve(def.fields.size());
+        for (const auto& f : def.fields)
         {
             fields.emplace_back(f.name, from_type_node(f.type_annot.get(), inst_env.get()));
         }
@@ -2574,6 +2324,16 @@ TypeChecker::eval_where_literal(const WhereLiteral& lit,
 // ── Main inference dispatch ───────────────────────────────────────────────────
 TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
 {
+    RecursionGuard recursion{_recursion_depth, _limits->checker_recursion};
+    if (!recursion)
+    {
+        if (!_recursion_limit_reported)
+        {
+            _recursion_limit_reported = true;
+            _diag.error(node.span, "checker recursion limit exceeded");
+        }
+        return TypeInfo::unknown();
+    }
     return variant_visit<TypeInfo>(
         node.data,
         overloads{
@@ -2635,6 +2395,11 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
             [](const ModuleDecl&) { return TypeInfo::nil(); },
             [&](const ImportDecl& d)
             {
+                if (_module_loader)
+                {
+                    (void)_module_loader->bind_checked_import(d, env, _diag);
+                    return TypeInfo::nil();
+                }
                 if (!d.alias.empty())
                 {
                     if (env.contains_local(d.alias) || _user_declared_traits.contains(d.alias) ||
@@ -2649,17 +2414,22 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                 if (_module_reg)
                 {
                     auto load_module_metadata =
-                        [&](const std::string& requested_path) -> ModuleRegistry::ModuleInfo*
+                        [&](const std::string& requested_path) -> std::optional<ModuleSnapshot>
                     {
-                        if (auto* found = _module_reg->find(requested_path))
+                        if (auto found = _module_reg->snapshot(requested_path))
                         {
-                            if (found->loading || found->loaded || !found->exports.empty())
+                            if (found->state == ModuleState::Compiling ||
+                                found->state == ModuleState::Compiled ||
+                                found->state == ModuleState::Loaded || !found->exports.empty())
                             {
                                 return found;
                             }
                         }
 
-                        auto* placeholder = _module_reg->reserve_module(requested_path);
+                        if (!_module_reg->begin_compile(requested_path))
+                        {
+                            return _module_reg->snapshot(requested_path);
+                        }
                         for (const auto& file_path :
                              _module_reg->resolve_candidates(requested_path))
                         {
@@ -2672,8 +2442,8 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                             auto prog = sub_parser.parse_program();
                             if (_diag.has_errors())
                             {
-                                placeholder->loading = false;
-                                return placeholder;
+                                _module_reg->fail(requested_path, "module metadata parse failed");
+                                return _module_reg->snapshot(requested_path);
                             }
                             auto declared = declared_module_path(prog);
                             if (!declared)
@@ -2681,16 +2451,16 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                                 _diag.error(SourceSpan{},
                                             "imported module file must declare module '" +
                                                 requested_path + "'");
-                                placeholder->loading = false;
-                                return placeholder;
+                                _module_reg->fail(requested_path, "missing module declaration");
+                                return _module_reg->snapshot(requested_path);
                             }
                             if (*declared != requested_path)
                             {
                                 _diag.error(SourceSpan{}, "module declaration '" + *declared +
                                                               "' does not match import path '" +
                                                               requested_path + "'");
-                                placeholder->loading = false;
-                                return placeholder;
+                                _module_reg->fail(requested_path, "module declaration mismatch");
+                                return _module_reg->snapshot(requested_path);
                             }
 
                             TypeChecker sub_checker{_diag};
@@ -2723,8 +2493,8 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                             if (!package_error.empty())
                             {
                                 _diag.error(SourceSpan{}, package_error);
-                                placeholder->loading = false;
-                                return placeholder;
+                                _module_reg->fail(requested_path, package_error);
+                                return _module_reg->snapshot(requested_path);
                             }
                             _module_reg->register_module_exports(
                                 requested_path, std::move(exports), std::move(export_types),
@@ -2732,16 +2502,16 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                                 package ? package->root : std::string{},
                                 package ? package->name : std::string{},
                                 package ? package->version : std::string{});
-                            return _module_reg->find(requested_path);
+                            return _module_reg->snapshot(requested_path);
                         }
 
-                        placeholder->loading = false;
-                        return nullptr;
+                        _module_reg->fail(requested_path, "unknown module '" + requested_path + "'");
+                        return std::nullopt;
                     };
 
                     std::string module_path = d.path;
                     std::string import_symbol = d.symbol;
-                    auto* info = load_module_metadata(module_path);
+                    auto info = load_module_metadata(module_path);
                     if (!info && import_symbol.empty() && !d.is_wildcard)
                     {
                         auto dot = d.path.rfind('.');
@@ -2749,11 +2519,11 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                         {
                             std::string candidate_module = d.path.substr(0, dot);
                             std::string candidate_symbol = d.path.substr(dot + 1);
-                            if (auto* split_info = load_module_metadata(candidate_module))
+                            if (auto split_info = load_module_metadata(candidate_module))
                             {
                                 module_path = std::move(candidate_module);
                                 import_symbol = std::move(candidate_symbol);
-                                info = split_info;
+                                info = std::move(split_info);
                             }
                         }
                     }
@@ -2783,9 +2553,9 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                         return internal_it == info->internal_types.end() ? TypeInfo::unknown()
                                                                          : internal_it->second;
                     };
+                    const auto current_package = _module_reg->current_package();
                     bool same_package_internal =
-                        !info->package_root.empty() &&
-                        info->package_root == _module_reg->current_package_root();
+                        !info->package.root.empty() && info->package.root == current_package.root;
                     auto is_visible_import = [&](const std::string& name)
                     {
                         return info->exports.contains(name) ||
@@ -3200,7 +2970,7 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                                 "field access on optional value requires '?.'");
                     obj_t = obj_t.inner();
                 }
-                if (auto index = field_index(d.field))
+                if (auto index = parse_field_index(d.field))
                 {
                     if (obj_t.kind() == TypeInfo::Kind::Pack)
                     {
@@ -3221,6 +2991,12 @@ TypeInfo TypeChecker::infer(const ast::Node& node, TypeEnv& env)
                                     "tuple index ." + d.field + " is out of bounds");
                         return TypeInfo::unknown();
                     }
+                }
+                if (obj_t.kind() == TypeInfo::Kind::Positional && is_decimal_digits(d.field))
+                {
+                    _diag.error(d.object ? d.object->span : SourceSpan{},
+                                "tuple index is out of bounds");
+                    return TypeInfo::unknown();
                 }
                 if (obj_t.kind() == TypeInfo::Kind::NamedTuple)
                 {
@@ -4203,7 +3979,12 @@ void TypeChecker::check_let_decl(const ast::LetDecl& d, TypeEnv& env)
             GenericStructDef def;
             for (const auto& tp : se.type_params->get<GenericTypeParams>().params)
                 def.param_names.push_back(tp.name);
-            def.fields = &se.fields;
+            def.fields.reserve(se.fields.size());
+            for (const auto& field : se.fields)
+            {
+                def.fields.push_back(GenericStructDef::Field{.name = field.name,
+                                                             .type_annot = ast::clone_node(field.type_annot)});
+            }
             def.scope = env.shared_from_this();
             _entities.define_generic_struct(d.name, std::move(def));
             _entities.define_type(env, d.name, TypeInfo::named(d.name), d.is_mut);
@@ -4276,10 +4057,13 @@ void TypeChecker::check_let_decl(const ast::LetDecl& d, TypeEnv& env)
                     "cannot infer type for '_' without a value or contextual type");
     }
 
+    const bool previous_intrinsic_annotation = _in_intrinsic_annotation;
+    _in_intrinsic_annotation = d.modifier.is_intrinsic;
     TypeInfo annotated =
         d.type_annot && contains_infer_hole(d.type_annot.get())
             ? resolve_type_annotation(d.type_annot.get(), inferred, env, d.type_annot->span)
             : from_type_node(d.type_annot.get(), &env);
+    _in_intrinsic_annotation = previous_intrinsic_annotation;
     if (annotated.is_mut())
     {
         is_mut = true;
@@ -4474,674 +4258,6 @@ TypeInfo TypeChecker::infer_binop(const ast::BinExpr& d, TypeEnv& env)
 }
 
 // ── infer_call ────────────────────────────────────────────────────────────────
-TypeInfo TypeChecker::infer_call(const ast::CallExpr& d, TypeEnv& env)
-{
-    if (d.callee && d.callee->is<FieldAccess>())
-    {
-        const auto& fa = d.callee->get<FieldAccess>();
-        TypeInfo field_callee_t = infer(*d.callee, env);
-
-        // Trait-qualified syntax: Trait.method(receiver, args...).
-        if (field_callee_t.kind() != TypeInfo::Kind::Func && fa.object && fa.object->is<Ident>())
-        {
-            const auto& trait = fa.object->get<Ident>().name;
-            if (is_known_trait(trait))
-            {
-                std::vector<TypeInfo> arg_types;
-                arg_types.reserve(d.args.size());
-                bool async_result = false;
-                for (const auto& a : d.args)
-                {
-                    TypeInfo arg_t = a.value ? infer(*a.value, env) : TypeInfo::unknown();
-                    if (arg_t.kind() == TypeInfo::Kind::Async)
-                    {
-                        arg_t = arg_t.inner();
-                        async_result = true;
-                    }
-                    arg_types.push_back(std::move(arg_t));
-                }
-                if (arg_types.empty())
-                {
-                    _diag.error(d.callee->span, "trait-qualified call requires a receiver");
-                    return TypeInfo::unknown();
-                }
-                if (!arg_types.front().is_unknown() &&
-                    !type_implements_trait(arg_types.front(), trait))
-                {
-                    _diag.error(d.args.front().value ? d.args.front().value->span : d.callee->span,
-                                "type " + arg_types.front().to_string() +
-                                    " does not implement trait '" + trait + "'");
-                }
-                if (auto ext = _trait_extension_method_types.find(trait);
-                    ext != _trait_extension_method_types.end())
-                {
-                    if (auto mt = ext->second.find(fa.field); mt != ext->second.end())
-                    {
-                        auto result = mt->second.ret_type();
-                        return async_result ? TypeInfo::async_(std::move(result)) : result;
-                    }
-                }
-                if (auto req = _trait_method_types.find(trait); req != _trait_method_types.end())
-                {
-                    if (auto mt = req->second.find(fa.field); mt != req->second.end())
-                    {
-                        auto result = mt->second.ret_type();
-                        return async_result ? TypeInfo::async_(std::move(result)) : result;
-                    }
-                }
-                return TypeInfo::unknown();
-            }
-        }
-
-        if (field_callee_t.kind() != TypeInfo::Kind::Func)
-        {
-            TypeInfo recv_t = fa.object ? infer(*fa.object, env) : TypeInfo::unknown();
-            bool async_arg_result = false;
-            for (const auto& a : d.args)
-            {
-                if (a.value)
-                {
-                    auto arg_t = infer(*a.value, env);
-                    if (arg_t.kind() == TypeInfo::Kind::Async)
-                    {
-                        async_arg_result = true;
-                    }
-                }
-            }
-            bool async_result = false;
-            if (recv_t.kind() == TypeInfo::Kind::Async)
-            {
-                recv_t = recv_t.inner();
-                async_result = true;
-            }
-            if (async_arg_result)
-            {
-                async_result = true;
-            }
-            if (recv_t.kind() == TypeInfo::Kind::Mut || recv_t.kind() == TypeInfo::Kind::Owned ||
-                recv_t.kind() == TypeInfo::Kind::Shared || recv_t.kind() == TypeInfo::Kind::Weak)
-            {
-                recv_t = recv_t.inner();
-            }
-            bool optional_result = false;
-            if (fa.optional)
-            {
-                if (recv_t.is_optional())
-                {
-                    recv_t = recv_t.inner();
-                    optional_result = true;
-                }
-                else if (!recv_t.is_unknown())
-                {
-                    _diag.error(fa.object ? fa.object->span : d.callee->span,
-                                "optional chain receiver must be optional, got " + recv_t.to_string());
-                }
-            }
-            auto call_result = [&](const TypeInfo& ty)
-            {
-                TypeInfo result = optional_result ? TypeInfo::optional(ty) : ty;
-                return async_result ? TypeInfo::async_(std::move(result)) : result;
-            };
-            if (recv_t.kind() == TypeInfo::Kind::Some)
-            {
-                std::string trait = name_of_type(recv_t.inner());
-                if (auto ext = _trait_extension_method_types.find(trait);
-                    ext != _trait_extension_method_types.end())
-                {
-                    if (auto mt = ext->second.find(fa.field); mt != ext->second.end())
-                    {
-                        return call_result(mt->second.ret_type());
-                    }
-                }
-                if (auto req = _trait_method_types.find(trait); req != _trait_method_types.end())
-                {
-                    if (auto mt = req->second.find(fa.field); mt != req->second.end())
-                    {
-                        return call_result(mt->second.ret_type());
-                    }
-                }
-            }
-            std::string tn = name_of_type(recv_t);
-            if (!tn.empty())
-            {
-                if (auto tt = _type_traits.find(tn); tt != _type_traits.end())
-                {
-                    std::vector<std::string> candidates;
-                    for (const auto& trait : tt->second)
-                    {
-                        auto req = _trait_methods.find(trait);
-                        if (req != _trait_methods.end() && req->second.contains(fa.field))
-                        {
-                            candidates.push_back(trait);
-                        }
-                    }
-                    if (candidates.size() > 1)
-                    {
-                        _diag.error(d.callee->span, "ambiguous method '" + fa.field + "' on " + tn +
-                                                        "; qualify with " + candidates.front() + "." +
-                                                        fa.field);
-                    }
-                }
-                if (auto mt = _method_types.find(tn); mt != _method_types.end())
-                {
-                    if (auto method = mt->second.find(fa.field); method != mt->second.end())
-                    {
-                        return call_result(method->second.ret_type());
-                    }
-                }
-                if (auto tt = _type_traits.find(tn); tt != _type_traits.end())
-                {
-                    for (const auto& trait : tt->second)
-                    {
-                        auto ext = _trait_extension_method_types.find(trait);
-                        if (ext == _trait_extension_method_types.end())
-                        {
-                            continue;
-                        }
-                        if (auto method = ext->second.find(fa.field); method != ext->second.end())
-                        {
-                            return call_result(method->second.ret_type());
-                        }
-                    }
-                }
-            }
-            return TypeInfo::unknown();
-        }
-    }
-
-    // Generic struct value construction can infer type parameters from field arguments.
-    // Type-level instantiation stays in angle-bracket type syntax: `Pair<Int, String>`.
-    if (d.callee && d.callee->is<Ident>())
-    {
-        const auto* generic_def = lookup_generic_struct(d.callee->get<Ident>().name, env);
-        if (generic_def && generic_def->fields)
-        {
-            bool has_named_value_args = std::any_of(d.args.begin(), d.args.end(),
-                                                    [](const Arg& a) { return !a.name.empty(); });
-            if (has_named_value_args || !d.args.empty())
-            {
-                auto generic_env = TypeEnv::make_child(env.shared_from_this());
-                for (const auto& name : generic_def->param_names)
-                {
-                    generic_env->define(name, TypeInfo::typevar(name));
-                }
-
-                std::unordered_map<std::string, TypeInfo> binds;
-                for (std::size_t field_index = 0; field_index < generic_def->fields->size(); ++field_index)
-                {
-                    const auto& field = (*generic_def->fields)[field_index];
-                    auto arg_it = has_named_value_args
-                                      ? std::find_if(d.args.begin(), d.args.end(),
-                                                     [&](const Arg& a)
-                                                     { return a.name == field.name; })
-                                      : (field_index < d.args.size() ? d.args.begin() + static_cast<std::ptrdiff_t>(field_index)
-                                                                    : d.args.end());
-                    if (arg_it == d.args.end() || !arg_it->value) continue;
-                    auto pattern = from_type_node(field.type_annot.get(), generic_env.get());
-                    auto actual = infer(*arg_it->value, env);
-                    bind_typevars(pattern, actual, binds);
-                }
-
-                std::vector<TypeInfo> targs;
-                targs.reserve(generic_def->param_names.size());
-                for (const auto& name : generic_def->param_names)
-                {
-                    auto it = binds.find(name);
-                    targs.push_back(it == binds.end() ? TypeInfo::unknown() : it->second);
-                }
-                if (auto inst = instantiate_generic_struct(*generic_def, targs, env))
-                {
-                    return *inst;
-                }
-            }
-        }
-    }
-
-    TypeInfo callee_t = d.callee ? infer(*d.callee, env) : TypeInfo::unknown();
-
-    // Evaluate argument types (always, for side effects on nested exprs)
-    std::vector<TypeInfo> arg_types;
-    arg_types.reserve(d.args.size());
-    for (const auto& a : d.args)
-        arg_types.push_back(a.value ? infer(*a.value, env) : TypeInfo::unknown());
-
-    if (d.callee && d.callee->is<Ident>())
-    {
-        const auto& callee_name = d.callee->get<Ident>().name;
-        if (auto it = _func_param_info.find(callee_name); it != _func_param_info.end())
-        {
-            const auto& params = it->second;
-            bool caller_named = std::any_of(d.args.begin(), d.args.end(),
-                                            [](const Arg& arg) { return !arg.name.empty(); });
-            if (caller_named)
-            {
-                std::unordered_set<std::string> param_names;
-                for (const auto& param : params)
-                {
-                    if (!param.name.empty()) param_names.insert(param.name);
-                }
-                std::unordered_set<std::string> seen_arg_names;
-                for (const auto& arg : d.args)
-                {
-                    if (arg.name.empty()) continue;
-                    if (!param_names.contains(arg.name))
-                    {
-                        _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                    "unknown named argument '" + arg.name + "'");
-                    }
-                    else if (!seen_arg_names.insert(arg.name).second)
-                    {
-                        _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                    "duplicate named argument '" + arg.name + "'");
-                    }
-                }
-            }
-            std::vector<bool> consumed(d.args.size(), false);
-            for (std::size_t i = 0; i < params.size(); ++i)
-            {
-                std::size_t arg_index = i;
-                if (caller_named && !params[i].name.empty())
-                {
-                    auto found = std::find_if(d.args.begin(), d.args.end(), [&](const Arg& arg)
-                                              { return arg.name == params[i].name; });
-                    if (found == d.args.end())
-                    {
-                        continue;
-                    }
-                    arg_index = static_cast<std::size_t>(std::distance(d.args.begin(), found));
-                }
-                if (arg_index >= d.args.size())
-                {
-                    continue;
-                }
-                consumed[arg_index] = true;
-                const auto& arg = d.args[arg_index];
-                if (params[i].is_ref)
-                {
-                    if (!arg.is_ref)
-                    {
-                        _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                    "argument " + std::to_string(i + 1) +
-                                        " must be passed with 'ref' to ref parameter");
-                    }
-                    bool requires_mut = params[i].is_ref_mut;
-                    if (!is_ref_argument_lvalue(arg.value.get(), env, requires_mut))
-                    {
-                        _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                    requires_mut
-                                        ? "ref mut argument must be a mutable binding or field"
-                                        : "ref argument must be a binding or field");
-                    }
-                }
-                else if (arg.is_ref)
-                {
-                    _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                "argument " + std::to_string(i + 1) + " is not a ref parameter");
-                }
-            }
-            for (std::size_t i = 0; i < d.args.size(); ++i)
-            {
-                if (!consumed[i] && d.args[i].is_ref)
-                {
-                    _diag.error(d.args[i].value ? d.args[i].value->span : SourceSpan{},
-                                "argument " + std::to_string(i + 1) + " is not a ref parameter");
-                }
-            }
-        }
-    }
-
-    if (callee_t.is_unknown()) return TypeInfo::unknown();
-
-    // Struct construction: calling a struct type object yields a value of that
-    // struct type (Docs/LANGUAGE_TYPE.md §9.2 — `IntStringPair(first 42, ...)`).
-    if (callee_t.kind() == TypeInfo::Kind::NamedTuple)
-    {
-        const auto& flds = callee_t.fields();
-        std::set<std::string> field_names;
-        for (const auto& f : flds) field_names.insert(f.first);
-        std::set<std::string> seen_arg_fields;
-        for (std::size_t i = 0; i < d.args.size(); ++i)
-        {
-            const auto& arg = d.args[i];
-            const TypeInfo* field_ty = nullptr;
-            if (!arg.name.empty())
-            {
-                if (!field_names.contains(arg.name))
-                {
-                    _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                "unknown field '" + arg.name + "'");
-                }
-                else if (!seen_arg_fields.insert(arg.name).second)
-                {
-                    _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                                "duplicate field '" + arg.name + "'");
-                }
-                for (const auto& f : flds)
-                    if (f.first == arg.name)
-                    {
-                        field_ty = &f.second;
-                        break;
-                    }
-            }
-            else if (i < flds.size())
-            {
-                field_ty = &flds[i].second;
-            }
-            TypeInfo actual_ty =
-                field_ty && arg.value
-                    ? return_type_for_expected_ref(arg.value.get(), env, arg_types[i], *field_ty)
-                    : arg_types[i];
-            if (field_ty && !is_assignable(actual_ty, *field_ty))
-            {
-                _diag.error(arg.value ? arg.value->span : SourceSpan{},
-                            "field '" + (arg.name.empty() ? std::to_string(i) : arg.name) +
-                                "' type mismatch: got " + actual_ty.to_string() + ", expected " +
-                                field_ty->to_string());
-            }
-        }
-        return callee_t;
-    }
-
-    // Non-function in call position is always an error
-    if (callee_t.kind() != TypeInfo::Kind::Func)
-    {
-        _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                    "called value has type " + callee_t.to_string() + " which is not callable");
-        return TypeInfo::unknown();
-    }
-
-    // Arity check
-    const auto& param_types = callee_t.type_list();
-    const std::vector<CallableParamInfo>* callable_params = nullptr;
-    if (d.callee && d.callee->is<Ident>())
-    {
-        const auto& callee_name = d.callee->get<Ident>().name;
-        if (auto it = _func_param_info.find(callee_name); it != _func_param_info.end())
-        {
-            callable_params = &it->second;
-        }
-    }
-
-    bool has_variadic_pack_param =
-        !param_types.empty() && param_types.back().kind() == TypeInfo::Kind::Pack;
-    bool wrong_arity =
-        !param_types.empty() && (has_variadic_pack_param ? arg_types.size() < param_types.size() - 1
-                                                         : arg_types.size() != param_types.size());
-    if (callable_params && callable_params->size() == param_types.size())
-    {
-        wrong_arity = arg_types.size() > param_types.size();
-        bool caller_named = std::any_of(d.args.begin(), d.args.end(),
-                                        [](const Arg& arg) { return !arg.name.empty(); });
-        for (std::size_t i = 0; i < callable_params->size(); ++i)
-        {
-            const auto& param = (*callable_params)[i];
-            bool supplied = false;
-            if (caller_named && !param.name.empty())
-            {
-                supplied = std::any_of(d.args.begin(), d.args.end(),
-                                       [&](const Arg& arg) { return arg.name == param.name; });
-            }
-            else
-            {
-                supplied = i < d.args.size();
-            }
-            if (!supplied && !param.has_default)
-            {
-                wrong_arity = true;
-                break;
-            }
-        }
-    }
-    if (wrong_arity)
-    {
-        _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                    "wrong number of arguments: expected " + std::to_string(param_types.size()) +
-                        ", got " + std::to_string(arg_types.size()));
-    }
-    else
-    {
-        bool caller_named = std::any_of(d.args.begin(), d.args.end(),
-                                        [](const Arg& arg) { return !arg.name.empty(); });
-        std::vector<std::pair<std::size_t, std::size_t>> arg_param_pairs;
-        arg_param_pairs.reserve(arg_types.size());
-        if (caller_named && callable_params && callable_params->size() == param_types.size())
-        {
-            for (std::size_t arg_index = 0; arg_index < d.args.size(); ++arg_index)
-            {
-                if (d.args[arg_index].name.empty()) continue;
-                for (std::size_t param_index = 0; param_index < callable_params->size();
-                     ++param_index)
-                {
-                    if ((*callable_params)[param_index].name == d.args[arg_index].name)
-                    {
-                        arg_param_pairs.emplace_back(arg_index, param_index);
-                        break;
-                    }
-                }
-            }
-        }
-        else
-        {
-            std::size_t pair_count = has_variadic_pack_param
-                                         ? arg_types.size()
-                                         : std::min(arg_types.size(), param_types.size());
-            for (std::size_t i = 0; i < pair_count; ++i)
-            {
-                arg_param_pairs.emplace_back(i,
-                                             has_variadic_pack_param && i >= param_types.size() - 1
-                                                 ? param_types.size() - 1
-                                                 : i);
-            }
-        }
-
-        bool async_result = false;
-        std::vector<TypeInfo> effective_arg_types = arg_types;
-        auto expected_arg_type = [&](std::size_t arg_index, std::size_t param_index,
-                                     const std::vector<TypeInfo>& params) -> TypeInfo
-        {
-            const auto& param = params[param_index];
-            if (!has_variadic_pack_param || param_index + 1 != params.size() ||
-                param.kind() != TypeInfo::Kind::Pack)
-            {
-                return param;
-            }
-            if (arg_types.size() == params.size() && arg_index == param_index &&
-                arg_types[arg_index].kind() == TypeInfo::Kind::Positional)
-            {
-                return param;
-            }
-            return param.inner();
-        };
-        for (const auto& [arg_index, param_index] : arg_param_pairs)
-        {
-            if (arg_index >= effective_arg_types.size() || param_index >= param_types.size())
-            {
-                continue;
-            }
-            if (effective_arg_types[arg_index].kind() == TypeInfo::Kind::Async &&
-                param_types[param_index].kind() != TypeInfo::Kind::Async)
-            {
-                effective_arg_types[arg_index] = effective_arg_types[arg_index].inner();
-                async_result = true;
-            }
-            TypeInfo expected = expected_arg_type(arg_index, param_index, param_types);
-            if (expected.kind() == TypeInfo::Kind::Pack &&
-                effective_arg_types[arg_index].kind() == TypeInfo::Kind::Positional)
-            {
-                TypeInfo element = TypeInfo::unknown();
-                for (const auto& elem : effective_arg_types[arg_index].type_list())
-                {
-                    if (element.is_unknown())
-                    {
-                        element = elem;
-                    }
-                    else if (!elem.is_unknown() && !is_assignable(elem, element))
-                    {
-                        element = TypeInfo::unknown();
-                        break;
-                    }
-                }
-                effective_arg_types[arg_index] = TypeInfo::pack(std::move(element));
-            }
-        }
-
-        std::unordered_map<std::string, TypeInfo> binds;
-        for (const auto& [arg_index, param_index] : arg_param_pairs)
-        {
-            bind_typevars(expected_arg_type(arg_index, param_index, param_types),
-                          effective_arg_types[arg_index], binds);
-        }
-
-        for (const auto& [tv, actual] : binds)
-        {
-            auto c_it = _typevar_constraints.find(tv);
-            if (c_it == _typevar_constraints.end())
-            {
-                continue;
-            }
-            for (const auto& atom : c_it->second)
-            {
-                // A constraint atom names either a trait (satisfaction test) or a
-                // concrete type (identity test, e.g. `not U is Float`).
-                bool holds = is_known_trait(atom.trait) ? type_implements_trait(actual, atom.trait)
-                                                        : (name_of_type(actual) == atom.trait);
-                if (atom.negated)
-                {
-                    if (holds)
-                    {
-                        _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                                    "type " + actual.to_string() + " violates constraint 'not " +
-                                        atom.trait + "'");
-                    }
-                }
-                else if (!holds)
-                {
-                    _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                                "type " + actual.to_string() + " does not satisfy constraint '" +
-                                    atom.trait + "'");
-                }
-            }
-        }
-
-        // Enforce combined predicate constraints (`any (A & B) T`, `any Alias T`).
-        for (const auto& [tv, actual] : binds)
-        {
-            auto p_it = _typevar_predicates.find(tv);
-            if (p_it == _typevar_predicates.end())
-            {
-                continue;
-            }
-            for (const auto& pred : p_it->second)
-            {
-                if (!satisfies_predicate(actual, pred))
-                {
-                    _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                                "type " + actual.to_string() + " does not satisfy constraint '" +
-                                    pred.to_string() + "'");
-                }
-            }
-        }
-
-        // Check `where T = U` / `T != U` relations between type parameters.
-        for (const auto& rel : _typevar_relations)
-        {
-            auto ai = binds.find(rel.a);
-            auto bi = binds.find(rel.b);
-            if (ai == binds.end() || bi == binds.end())
-            {
-                continue;
-            }
-            bool equal = ai->second.to_string() == bi->second.to_string();
-            if (rel.must_be_equal && !equal)
-            {
-                _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                            "type parameters must be equal but got " + ai->second.to_string() +
-                                " and " + bi->second.to_string());
-            }
-            else if (!rel.must_be_equal && equal)
-            {
-                _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                            "type parameters must differ but both are " + ai->second.to_string());
-            }
-        }
-
-        // Check `where ... or ...` disjunctions: at least one branch must hold.
-        // A disjunction is only rejected when every branch *definitively* fails;
-        // branches with unresolved type variables stay inconclusive so partially
-        // resolved generics are never falsely rejected.
-        for (const auto& disj : _typevar_disjunctions)
-        {
-            bool satisfied = false;
-            bool inconclusive = false;
-            for (const auto& branch : disj.branches)
-            {
-                bool branch_holds = true;
-                bool branch_unknown = false;
-                for (const auto& lit : branch)
-                {
-                    switch (eval_where_literal(lit, binds))
-                    {
-                        case LitState::Hold:
-                            break;
-                        case LitState::Fail:
-                            branch_holds = false;
-                            break;
-                        case LitState::Unknown:
-                            branch_unknown = true;
-                            break;
-                    }
-                    if (!branch_holds) break;
-                }
-                if (branch_holds && !branch_unknown)
-                {
-                    satisfied = true;
-                    break;
-                }
-                if (branch_holds && branch_unknown)
-                {
-                    inconclusive = true;
-                }
-            }
-            if (!satisfied && !inconclusive && !disj.branches.empty())
-            {
-                _diag.error(d.callee ? d.callee->span : SourceSpan{},
-                            "type arguments satisfy no branch of the 'where' "
-                            "disjunction constraint");
-            }
-        }
-
-        std::vector<TypeInfo> inst_params;
-        inst_params.reserve(param_types.size());
-        for (const auto& p : param_types)
-        {
-            inst_params.push_back(substitute_typevars(p, binds));
-        }
-
-        // Argument type check
-        for (const auto& [arg_index, param_index] : arg_param_pairs)
-        {
-            if (param_index >= inst_params.size()) continue;
-            auto expected = expected_arg_type(arg_index, param_index, inst_params);
-            if (!is_assignable(effective_arg_types[arg_index], expected))
-            {
-                _diag.error(d.args[arg_index].value ? d.args[arg_index].value->span : SourceSpan{},
-                            "argument " + std::to_string(arg_index + 1) + " type mismatch: got " +
-                                effective_arg_types[arg_index].to_string() + ", expected " +
-                                expected.to_string());
-            }
-        }
-
-        TypeInfo result = substitute_typevars(callee_t.ret_type(), binds);
-        if (!async_result || result.kind() == TypeInfo::Kind::Async)
-        {
-            return result;
-        }
-        return TypeInfo::async_(std::move(result));
-    }
-
-    return callee_t.ret_type();
-}
-
 // ── infer_if ──────────────────────────────────────────────────────────────────
 TypeInfo TypeChecker::infer_if(const ast::IfExpr& d, TypeEnv& env)
 {
