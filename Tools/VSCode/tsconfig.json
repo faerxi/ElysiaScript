@@ -9,6 +9,7 @@
     "strict": true,
     "moduleResolution": "node16",
     "esModuleInterop": true,
+    "types": ["node", "vscode"],
     "skipLibCheck": true
   },
   "include": ["src"]

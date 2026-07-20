@@ -1,25 +1,30 @@
-import * as childProcess from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import {
+  CompilerProcessError,
+  CompilerProcessRunner,
+  type DiagnosticSeverity,
+  type ParsedDiagnostic,
+  parseDiagnostics,
+  resolveCompiler,
+  runFileArguments,
+  runSelectionArguments,
+  runVersionedCompiler
+} from './compilerProcess.js';
 
 const languageId = 'elysiascript';
 const diagnosticCollection = vscode.languages.createDiagnosticCollection('elysiascript');
 const semanticTokenTypes = ['comment', 'keyword', 'type', 'number', 'string', 'property', 'function', 'operator', 'macro'];
 const semanticLegend = new vscode.SemanticTokensLegend(semanticTokenTypes);
-
-interface ParsedDiagnostic {
-  file: string;
-  line: number;
-  column: number;
-  severity: vscode.DiagnosticSeverity;
-  message: string;
-  length: number;
-}
+const compilerRunner = new CompilerProcessRunner();
+let extensionRoot: string | undefined;
+let trustWarningShown = false;
 
 export function activate(context: vscode.ExtensionContext): void {
+  extensionRoot = context.extensionUri.fsPath;
   context.subscriptions.push(diagnosticCollection);
+  context.subscriptions.push({ dispose: () => compilerRunner.dispose() });
   context.subscriptions.push(vscode.commands.registerCommand('elysiascript.runFile', runCurrentFile));
   context.subscriptions.push(vscode.commands.registerCommand('elysiascript.checkFile', checkCurrentFile));
   context.subscriptions.push(vscode.commands.registerCommand('elysiascript.openRepl', openRepl));
@@ -51,6 +56,13 @@ export function activate(context: vscode.ExtensionContext): void {
       void updateDiagnostics(document);
     }
   }));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => {
+    compilerRunner.cancel(document.uri.toString());
+    diagnosticCollection.delete(document.uri);
+  }));
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
+    trustWarningShown = false;
+  }));
 
   for (const document of vscode.workspace.textDocuments) {
     if (isElysiaDocument(document) && getConfig().get<boolean>('diagnosticsOnOpen', false)) {
@@ -60,119 +72,117 @@ export function activate(context: vscode.ExtensionContext): void {
 }
 
 export function deactivate(): void {
+  compilerRunner.dispose();
   diagnosticCollection.dispose();
+  extensionRoot = undefined;
 }
 
 async function runCurrentFile(): Promise<void> {
   const editor = await requireElysiaEditor();
   if (!editor) return;
+  const compilerPath = compilerPathOrWarn();
+  if (!compilerPath) return;
   await editor.document.save();
-  const terminal = getTerminal();
-  terminal.show();
-  terminal.sendText(`${shellQuote(resolveCompilerPath())} ${shellQuote(editor.document.uri.fsPath)}`);
+  await executeCompilerTask(
+    'Run Current File',
+    compilerPath,
+    runFileArguments(editor.document.uri.fsPath),
+    workspaceRootFor(editor.document) ?? path.dirname(editor.document.uri.fsPath),
+    editor.document
+  );
 }
 
 async function checkCurrentFile(): Promise<void> {
   const editor = await requireElysiaEditor();
   if (!editor) return;
+  if (!compilerPathOrWarn()) return;
   await editor.document.save();
   await updateDiagnostics(editor.document, true);
 }
 
 async function openRepl(): Promise<void> {
-  const terminal = getTerminal();
-  terminal.show();
-  terminal.sendText(shellQuote(resolveCompilerPath()));
+  const compilerPath = compilerPathOrWarn();
+  if (!compilerPath) return;
+  await executeCompilerTask(
+    'Open REPL',
+    compilerPath,
+    [],
+    firstWorkspaceRoot() ?? extensionRoot
+  );
 }
 
 async function runSelection(): Promise<void> {
   const editor = await requireElysiaEditor();
   if (!editor) return;
+  const compilerPath = compilerPathOrWarn();
+  if (!compilerPath) return;
   const selectionText = editor.document.getText(editor.selection).trim();
   if (!selectionText) {
     void vscode.window.showInformationMessage('Select ElysiaScript code to run.');
     return;
   }
-  const terminal = getTerminal();
-  terminal.show();
-  terminal.sendText(`${shellQuote(resolveCompilerPath())} -e ${shellQuote(selectionText)}`);
+  await executeCompilerTask(
+    'Run Selection',
+    compilerPath,
+    runSelectionArguments(selectionText),
+    workspaceRootFor(editor.document) ?? path.dirname(editor.document.uri.fsPath),
+    editor.document
+  );
 }
 
 async function updateDiagnostics(document: vscode.TextDocument, showStatus = false): Promise<void> {
   if (document.isUntitled) return;
-  const compilerPath = resolveCompilerPath();
+  const compilerPath = compilerPathOrWarn();
+  if (!compilerPath) return;
   const cwd = workspaceRootFor(document) ?? path.dirname(document.uri.fsPath);
+  const requestVersion = document.version;
+  const maxDiagnostics = getConfig().get<number>('maxDiagnostics', 200);
 
-  const output = await runCompiler(compilerPath, [document.uri.fsPath], cwd);
-  const diagnostics = parseDiagnostics(output.stdout + output.stderr, document.uri.fsPath)
-    .map((diagnostic) => toVsCodeDiagnostic(diagnostic));
-
-  diagnosticCollection.set(document.uri, diagnostics);
-  if (showStatus) {
-    const label = diagnostics.length === 0 ? 'No diagnostics.' : `${diagnostics.length} diagnostic(s).`;
-    void vscode.window.showInformationMessage(`ElysiaScript check finished: ${label}`);
-  }
-}
-
-function runCompiler(command: string, args: string[], cwd: string): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-  return new Promise((resolve) => {
-    childProcess.execFile(command, args, { cwd, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      const exitCode = typeof (error as { code?: unknown } | null)?.code === 'number'
-        ? (error as { code: number }).code
-        : null;
-      resolve({ stdout, stderr, exitCode });
+  try {
+    const output = await runVersionedCompiler({
+      runner: compilerRunner,
+      key: document.uri.toString(),
+      version: requestVersion,
+      currentVersion: () => document.version,
+      command: compilerPath,
+      args: runFileArguments(document.uri.fsPath),
+      cwd
     });
-  });
-}
+    if (!output) return;
 
-function parseDiagnostics(output: string, defaultFile: string): ParsedDiagnostic[] {
-  const lines = output.split(/\r?\n/);
-  const diagnostics: ParsedDiagnostic[] = [];
-  const headerPattern = /^(.*?):(\d+):(\d+):\s+(error|warning|note):\s+(.*)$/;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const match = headerPattern.exec(lines[index]);
-    if (!match) continue;
-
-    let length = 1;
-    if (index + 2 < lines.length) {
-      const caretLine = lines[index + 2];
-      const caretIndex = caretLine.indexOf('^');
-      if (caretIndex >= 0) {
-        const tildes = caretLine.slice(caretIndex + 1).match(/^~*/)?.[0].length ?? 0;
-        length = Math.max(1, tildes + 1);
-      }
+    const diagnostics = parseDiagnostics(
+      output.stdout + output.stderr,
+      document.uri.fsPath,
+      maxDiagnostics
+    ).map(toVsCodeDiagnostic);
+    diagnosticCollection.set(document.uri, diagnostics);
+    if (showStatus) {
+      const label = diagnostics.length === 0 ? 'No diagnostics.' : `${diagnostics.length} diagnostic(s).`;
+      void vscode.window.showInformationMessage(`ElysiaScript check finished: ${label}`);
     }
-
-    diagnostics.push({
-      file: path.resolve(path.dirname(defaultFile), match[1]),
-      line: Number(match[2]),
-      column: Number(match[3]),
-      severity: severityFromString(match[4]),
-      message: match[5],
-      length
-    });
+  } catch (error) {
+    if (error instanceof CompilerProcessError && error.kind === 'cancelled') return;
+    const message = error instanceof Error ? error.message : String(error);
+    void vscode.window.showErrorMessage(`ElysiaScript diagnostics failed: ${message}`);
   }
-
-  return diagnostics.filter((diagnostic) => sameFile(diagnostic.file, defaultFile));
 }
 
 function toVsCodeDiagnostic(parsed: ParsedDiagnostic): vscode.Diagnostic {
   const start = new vscode.Position(Math.max(0, parsed.line - 1), Math.max(0, parsed.column - 1));
   const end = start.translate(0, parsed.length);
-  return new vscode.Diagnostic(new vscode.Range(start, end), parsed.message, parsed.severity);
+  return new vscode.Diagnostic(
+    new vscode.Range(start, end),
+    parsed.message,
+    severityToVsCode(parsed.severity)
+  );
 }
 
-function severityFromString(severity: string): vscode.DiagnosticSeverity {
+function severityToVsCode(severity: DiagnosticSeverity): vscode.DiagnosticSeverity {
   switch (severity) {
     case 'warning': return vscode.DiagnosticSeverity.Warning;
     case 'note': return vscode.DiagnosticSeverity.Information;
     default: return vscode.DiagnosticSeverity.Error;
   }
-}
-
-function sameFile(left: string, right: string): boolean {
-  return path.normalize(left) === path.normalize(right);
 }
 
 async function requireElysiaEditor(): Promise<vscode.TextEditor | undefined> {
@@ -194,33 +204,49 @@ function shouldForceElysiaLanguage(document: vscode.TextDocument): boolean {
     && document.languageId !== languageId;
 }
 
-function getTerminal(): vscode.Terminal {
-  return vscode.window.terminals.find((terminal) => terminal.name === 'ElysiaScript')
-    ?? vscode.window.createTerminal('ElysiaScript');
-}
+function compilerPathOrWarn(): string | undefined {
+  const compilerPath = resolveCompiler({
+    workspaceTrusted: vscode.workspace.isTrusted,
+    configuredPath: getConfig().get<string>('compilerPath', ''),
+    workspaceRoot: firstWorkspaceRoot(),
+    buildDirectory: getConfig().get<string>('buildDirectory', 'Build/Mac/Debug'),
+    extensionRoot: extensionRoot ?? '',
+    exists: fs.existsSync
+  });
+  if (compilerPath) return compilerPath;
 
-function resolveCompilerPath(): string {
-  const configured = getConfig().get<string>('compilerPath', '').trim();
-  if (configured) return configured;
-
-  const root = firstWorkspaceRoot();
-  if (root) {
-    const buildDirectory = getConfig().get<string>('buildDirectory', 'Build/Mac/Debug');
-    const candidates = [
-      path.join(root, buildDirectory, executableName('elysc')),
-      path.join(root, 'Build', 'Mac', 'Debug', executableName('elysc')),
-      path.join(root, 'build', executableName('elysc'))
-    ];
-    for (const candidate of candidates) {
-      if (fs.existsSync(candidate)) return candidate;
-    }
+  if (!trustWarningShown) {
+    trustWarningShown = true;
+    void vscode.window.showWarningMessage(
+      'ElysiaScript did not start a compiler because this workspace is not trusted. Trust the workspace to enable diagnostics and Run commands.'
+    );
   }
-
-  return executableName('elysc');
+  return undefined;
 }
 
-function executableName(name: string): string {
-  return os.platform() === 'win32' ? `${name}.exe` : name;
+async function executeCompilerTask(
+  name: string,
+  compilerPath: string,
+  args: string[],
+  cwd: string | undefined,
+  document?: vscode.TextDocument
+): Promise<void> {
+  const folder = document ? vscode.workspace.getWorkspaceFolder(document.uri) : undefined;
+  const scope = folder
+    ?? (vscode.workspace.workspaceFolders ? vscode.TaskScope.Workspace : vscode.TaskScope.Global);
+  const execution = new vscode.ProcessExecution(compilerPath, args, cwd ? { cwd } : undefined);
+  const task = new vscode.Task(
+    { type: 'elysiascript', command: compilerPath },
+    scope,
+    name,
+    'ElysiaScript',
+    execution
+  );
+  task.presentationOptions = {
+    reveal: vscode.TaskRevealKind.Always,
+    panel: vscode.TaskPanelKind.Shared
+  };
+  await vscode.tasks.executeTask(task);
 }
 
 function workspaceRootFor(document: vscode.TextDocument): string | undefined {
@@ -233,13 +259,6 @@ function firstWorkspaceRoot(): string | undefined {
 
 function getConfig(): vscode.WorkspaceConfiguration {
   return vscode.workspace.getConfiguration('elysiaScript');
-}
-
-function shellQuote(value: string): string {
-  if (os.platform() === 'win32') {
-    return `"${value.replace(/"/g, '\\"')}"`;
-  }
-  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 class ElysiaDocumentSymbolProvider implements vscode.DocumentSymbolProvider {
